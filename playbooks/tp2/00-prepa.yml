@@ -1,0 +1,107 @@
+---
+# =============================================================================
+# TP2 — Étape 0a : Préparation de la VM (FQDN, swap 2 Go, ports >= 80, image IPA)
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp2/00-prepa.yml
+# (Ajoutez -K si votre utilisateur nécessite un mot de passe sudo)
+
+- name: "TP2 / Étape 0a — Préparation de la VM et téléchargement de l'image FreeIPA"
+  hosts: cible
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+
+  tasks:
+    - name: Nom d'hôte complet (FQDN) — exigé par Kerberos
+      ansible.builtin.hostname:
+        name: "{{ vm_fqdn }}"
+      become: true
+
+    - name: S'assurer que /etc/cloud/cloud.cfg.d existe (compatible VM personnelle sans cloud-init)
+      ansible.builtin.file:
+        path: /etc/cloud/cloud.cfg.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      become: true
+
+    - name: Empêcher cloud-init de remettre l'ancien nom au démarrage
+      ansible.builtin.copy:
+        dest: /etc/cloud/cloud.cfg.d/99-preserve-hostname.cfg
+        content: "preserve_hostname: true\n"
+        owner: root
+        group: root
+        mode: "0644"
+      become: true
+
+    - name: Retirer l'entrée loopback 127.0.1.1 de /etc/hosts (évite les conflits Kerberos / ipa-client)
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '^127\.0\.1\.1\s+'
+        state: absent
+      become: true
+
+    - name: Associer l'IP principale de la VM ({{ vm_ip }}) à son FQDN ({{ vm_fqdn }}) dans /etc/hosts
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '^{{ vm_ip | regex_escape }}\s+'
+        line: "{{ vm_ip }} {{ vm_fqdn }} {{ vm_hostname | lower }}"
+        state: present
+      become: true
+
+    - name: Fichier d'échange de 2 Go (FreeIPA + Netbox sur ~3,8 Go de RAM)
+      ansible.builtin.shell: "fallocate -l 2G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=2048"
+      args:
+        creates: /swapfile
+      register: swapfile
+      become: true
+
+    - name: Formater et activer le swap
+      ansible.builtin.shell: chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+      when: swapfile.changed
+      become: true
+
+    - name: Swap persistant dans /etc/fstab
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        line: "/swapfile none swap sw 0 0"
+        state: present
+      become: true
+
+    # Un conteneur rootless ne peut pas ouvrir les ports < 1024 ; FreeIPA a besoin
+    # de 80, 88, 389, 443, 464 et 636. On abaisse le seuil à 80 pour tout le système,
+    # un compromis documenté dans le README (tout utilisateur local peut écouter >= 80).
+    - name: Autoriser les ports >= 80 aux utilisateurs non privilégiés
+      ansible.posix.sysctl:
+        name: net.ipv4.ip_unprivileged_port_start
+        value: "80"
+        sysctl_file: /etc/sysctl.d/90-ports-rootless.conf
+        reload: true
+      become: true
+
+    - name: Installer python3-cryptography (requis par community.crypto.openssh_keypair)
+      ansible.builtin.apt:
+        name: python3-cryptography
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      become: true
+
+    - name: Télécharger l'image FreeIPA (~900 Mo) — à lancer en début de séance
+      containers.podman.podman_image:
+        name: "{{ ipa_image }}"
+      become: false
+
+    - name: Vérifier le FQDN et l'état du swap
+      ansible.builtin.command: hostname -f
+      register: prepa_fqdn_check
+      changed_when: false
+
+    - name: Afficher le résumé de la préparation
+      ansible.builtin.debug:
+        msg:
+          - "FQDN configuré : {{ prepa_fqdn_check.stdout }}"
+          - "Seuil ports non privilégiés : 80"
+          - "Image FreeIPA prête : {{ ipa_image }}"

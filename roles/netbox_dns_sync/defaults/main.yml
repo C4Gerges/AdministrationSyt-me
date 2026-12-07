@@ -1,0 +1,10 @@
+---
+infra_domain: "tp.lan"
+traefik_web_port: 8080
+netbox_hostname: "netbox.{{ infra_domain }}"
+
+bind_zones_dir: "/etc/bind/zones"
+bind_zone_file: "{{ bind_zones_dir }}/db.{{ infra_domain }}"
+
+dns_cname_records: []
+dns_extra_records: []

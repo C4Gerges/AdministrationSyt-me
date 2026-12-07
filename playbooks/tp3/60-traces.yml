@@ -1,0 +1,18 @@
+---
+# =============================================================================
+# TP3 — Étape 6 : Traces distribuées (Grafana Tempo, HotROD, Traefik OTLP)
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp3/60-traces.yml --ask-vault-pass
+
+- name: "TP3 / Étape 6 — Déploiement de Tempo & HotROD, tracing Traefik OTLP, source Grafana et cible Prometheus"
+  hosts: cible
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+    - ../../group_vars/vault.yml
+  roles:
+    - role: traces
+    - role: traefik
+    - role: grafana
+    - role: prometheus

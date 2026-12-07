@@ -1,0 +1,120 @@
+---
+# =============================================================================
+# TP2 — Étape 4 : Contrôle d'accès centralisé (règles HBAC et sudo par groupe)
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp2/50-acces.yml --ask-vault-pass
+# (Ajoutez -K si votre utilisateur nécessite un mot de passe sudo)
+
+# Play 1 : Collecter le FQDN réel de la VM hôte (et non celui du conteneur ipa)
+- name: "TP2 / Étape 4a — Résolution du FQDN de la VM cible"
+  hosts: cible
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+
+  tasks:
+    - name: Enregistrer le FQDN exact de la VM cible pour les règles HBAC et sudo
+      ansible.builtin.set_fact:
+        target_vm_fqdn: "{{ vm_fqdn }}"
+
+# Play 2 : Appliquer les règles HBAC et sudo dans FreeIPA (par groupes uniquement)
+# ORDRE IMPÉRATIF : créer et activer les règles explicites AVANT de désactiver allow_all.
+- name: "TP2 / Étape 4b — Règles HBAC et sudo dans FreeIPA"
+  hosts: ipa
+  gather_facts: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+    - ../../group_vars/vault.yml
+  vars:
+    target_vm_fqdn: "{{ hostvars[groups['cible'][0]]['target_vm_fqdn'] }}"
+  module_defaults:
+    group/freeipa.ansible_freeipa.modules:
+      ipaadmin_password: "{{ ipa_admin_password }}"
+
+  tasks:
+    - name: Vérifier que le mot de passe admin FreeIPA est disponible dans Vault
+      ansible.builtin.assert:
+        that:
+          - vault_ipa_admin_password is defined and (vault_ipa_admin_password | length) >= 8
+        fail_msg: "Variable vault_ipa_admin_password absente ou invalide dans group_vars/vault.yml."
+        quiet: true
+
+    - name: "HBAC 1/2 — Autoriser SSH sur {{ target_vm_fqdn }} pour admins-infra et devs"
+      freeipa.ansible_freeipa.ipahbacrule:
+        name: allow-ssh-vm
+        description: "Autoriser l'acces SSH sur la VM aux groupes admins-infra et devs"
+        group: "{{ ipa_hbac_ssh_groups }}"
+        host:
+          - "{{ target_vm_fqdn }}"
+        hbacsvc:
+          - sshd
+        state: present
+      register: hbac_ssh_rule
+
+    - name: "HBAC 2/2 — Autoriser les services PAM sudo/sudo-i sur {{ target_vm_fqdn }} pour admins-infra"
+      freeipa.ansible_freeipa.ipahbacrule:
+        name: allow-sudo-admins
+        description: "Autoriser les services PAM sudo et sudo-i sur la VM au groupe admins-infra"
+        group: "{{ ipa_hbac_sudo_groups }}"
+        host:
+          - "{{ target_vm_fqdn }}"
+        hbacsvc:
+          - sudo
+          - sudo-i
+        state: present
+      register: hbac_sudo_rule
+
+    - name: "SUDO — Autoriser l'élévation sudo complète sur {{ target_vm_fqdn }} pour admins-infra"
+      freeipa.ansible_freeipa.ipasudorule:
+        name: admins-infra-sudo
+        description: "Autoriser sudo complet (sans mot de passe pour les tests) au groupe admins-infra"
+        group: "{{ ipa_sudo_groups }}"
+        host:
+          - "{{ target_vm_fqdn }}"
+        cmdcategory: all
+        runasusercategory: all
+        runasgroupcategory: all
+        sudooption:
+          - "!authenticate"
+        state: present
+      register: sudo_admins_rule
+
+    - name: "HBAC — Désactiver la règle par défaut allow_all (uniquement après création des règles explicites)"
+      freeipa.ansible_freeipa.ipahbacrule:
+        name: allow_all
+        state: disabled
+      register: hbac_disable_allow_all
+
+    - name: Enregistrer si au moins une règle HBAC ou sudo a changé
+      ansible.builtin.set_fact:
+        ipa_access_rules_changed: >-
+          {{
+            (hbac_ssh_rule.changed | bool)
+            or (hbac_sudo_rule.changed | bool)
+            or (sudo_admins_rule.changed | bool)
+            or (hbac_disable_allow_all.changed | bool)
+          }}
+
+# Play 3 : Invalider le cache SSSD sur la VM uniquement si des règles ont été modifiées
+- name: "TP2 / Étape 4c — Rafraîchissement du cache SSSD après modification des règles"
+  hosts: cible
+  gather_facts: false
+  become: true
+
+  tasks:
+    - name: Invalider le cache SSSD (sss_cache -E)
+      ansible.builtin.command: sss_cache -E
+      when: hostvars[groups['ipa'][0]]['ipa_access_rules_changed'] | default(false) | bool
+      changed_when: true
+
+    - name: Redémarrer SSSD pour forcer la récupération immédiate des règles sudo et HBAC
+      ansible.builtin.systemd:
+        name: sssd
+        state: restarted
+      when: hostvars[groups['ipa'][0]]['ipa_access_rules_changed'] | default(false) | bool
+
+    - name: Attendre 2 secondes que SSSD recharge les règles depuis FreeIPA
+      ansible.builtin.pause:
+        seconds: 2
+      when: hostvars[groups['ipa'][0]]['ipa_access_rules_changed'] | default(false) | bool

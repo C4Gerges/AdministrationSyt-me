@@ -1,0 +1,27 @@
+---
+# =============================================================================
+# TP3 — Playbook maître (déploiement complet & test d'idempotence du TP3)
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp3/site.yml --ask-vault-pass
+# (Ajoutez -K si votre utilisateur nécessite un mot de passe sudo)
+
+- name: Importer l'étape 0 — node_exporter natif (collecteurs textfile + systemd)
+  ansible.builtin.import_playbook: 00-node-exporter.yml
+
+- name: Importer l'étape 1 — Métriques Traefik et Prometheus
+  ansible.builtin.import_playbook: 10-prometheus.yml
+
+- name: Importer l'étape 2 — Découverte DNS SRV (Netbox Services -> BIND9 -> Prometheus)
+  ansible.builtin.import_playbook: 20-decouverte-dns.yml
+
+- name: Importer l'étape 3 — Sauvegarde textfile, règles d'alerte et tests promtool
+  ansible.builtin.import_playbook: 30-alertes.yml
+
+- name: Importer l'étape 4 — Alertmanager et Mailpit
+  ansible.builtin.import_playbook: 40-alertmanager.yml
+
+- name: Importer l'étape 5 — Grafana provisionné (Node Exporter Full + Infrastructure)
+  ansible.builtin.import_playbook: 50-grafana.yml
+
+- name: Importer l'étape 6 — Traces distribuées (Tempo, HotROD, Traefik OTLP)
+  ansible.builtin.import_playbook: 60-traces.yml

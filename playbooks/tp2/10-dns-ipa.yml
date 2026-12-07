@@ -1,0 +1,15 @@
+---
+# =============================================================================
+# TP2 — Étape 0b : Publication DNS FreeIPA (A, SRV, TXT via $INCLUDE BIND9)
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp2/10-dns-ipa.yml
+# (Ajoutez -K si votre utilisateur nécessite un mot de passe sudo)
+
+- name: "TP2 / Étape 0b — Publication des enregistrements DNS FreeIPA (A, SRV, TXT)"
+  hosts: cible
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+  roles:
+    - role: dns_ipa

@@ -1,0 +1,266 @@
+---
+# =============================================================================
+# Initialisation idempotente des objets de base dans l'inventaire Netbox
+# Déclare : Site -> Cluster Type -> Cluster -> VM -> Interface eth0 -> IP IPAM
+# =============================================================================
+
+# --- 1. Site ---
+- name: Vérifier si le Site '{{ netbox_site_name }}' existe dans Netbox
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/dcim/sites/?slug={{ netbox_site_slug }}"
+    method: GET
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Accept: "application/json"
+  register: netbox_site_check
+  changed_when: false
+
+- name: Créer le Site '{{ netbox_site_name }}' dans Netbox
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/dcim/sites/"
+    method: POST
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Content-Type: "application/json"
+    body_format: json
+    body:
+      name: "{{ netbox_site_name }}"
+      slug: "{{ netbox_site_slug }}"
+      status: "active"
+      description: "Site principal de l'infrastructure M2 Administration des Systèmes"
+    status_code: 201
+  register: netbox_site_created
+  when: netbox_site_check.json.count == 0
+  changed_when: true
+
+- name: Enregistrer l'identifiant du Site Netbox
+  ansible.builtin.set_fact:
+    netbox_site_id: >-
+      {{
+        netbox_site_check.json.results[0].id
+        if netbox_site_check.json.count > 0
+        else netbox_site_created.json.id
+      }}
+
+# --- 2. Type de cluster ---
+- name: Vérifier si le type de cluster '{{ netbox_cluster_type_name }}' existe
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/virtualization/cluster-types/?slug={{ netbox_cluster_type_slug }}"
+    method: GET
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Accept: "application/json"
+  register: netbox_cluster_type_check
+  changed_when: false
+
+- name: Créer le type de cluster '{{ netbox_cluster_type_name }}'
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/virtualization/cluster-types/"
+    method: POST
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Content-Type: "application/json"
+    body_format: json
+    body:
+      name: "{{ netbox_cluster_type_name }}"
+      slug: "{{ netbox_cluster_type_slug }}"
+    status_code: 201
+  register: netbox_cluster_type_created
+  when: netbox_cluster_type_check.json.count == 0
+  changed_when: true
+
+- name: Enregistrer l'identifiant du type de cluster
+  ansible.builtin.set_fact:
+    netbox_cluster_type_id: >-
+      {{
+        netbox_cluster_type_check.json.results[0].id
+        if netbox_cluster_type_check.json.count > 0
+        else netbox_cluster_type_created.json.id
+      }}
+
+# --- 3. Cluster ---
+- name: Vérifier si le cluster '{{ netbox_cluster_name }}' existe
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/virtualization/clusters/?name={{ netbox_cluster_name }}"
+    method: GET
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Accept: "application/json"
+  register: netbox_cluster_check
+  changed_when: false
+
+- name: Créer le cluster '{{ netbox_cluster_name }}' rattaché au Site
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/virtualization/clusters/"
+    method: POST
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Content-Type: "application/json"
+    body_format: json
+    body:
+      name: "{{ netbox_cluster_name }}"
+      type: "{{ netbox_cluster_type_id | int }}"
+      site: "{{ netbox_site_id | int }}"
+      status: "active"
+    status_code: 201
+  register: netbox_cluster_created
+  when: netbox_cluster_check.json.count == 0
+  changed_when: true
+
+- name: Enregistrer l'identifiant du cluster
+  ansible.builtin.set_fact:
+    netbox_cluster_id: >-
+      {{
+        netbox_cluster_check.json.results[0].id
+        if netbox_cluster_check.json.count > 0
+        else netbox_cluster_created.json.id
+      }}
+
+# --- 4. Machine virtuelle (VM) ---
+- name: Vérifier si la VM '{{ vm_hostname }}' existe dans Netbox
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/virtualization/virtual-machines/?name={{ vm_hostname }}"
+    method: GET
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Accept: "application/json"
+  register: netbox_vm_check
+  changed_when: false
+
+- name: Créer la VM '{{ vm_hostname }}' dans Netbox
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/virtualization/virtual-machines/"
+    method: POST
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Content-Type: "application/json"
+    body_format: json
+    body:
+      name: "{{ vm_hostname }}"
+      cluster: "{{ netbox_cluster_id | int }}"
+      site: "{{ netbox_site_id | int }}"
+      status: "active"
+      comments: "VM principale hébergeant la pile d'infrastructure du TP1"
+    status_code: 201
+  register: netbox_vm_created
+  when: netbox_vm_check.json.count == 0
+  changed_when: true
+
+- name: Enregistrer l'identifiant et l'IP principale actuelle de la VM
+  ansible.builtin.set_fact:
+    netbox_vm_id: >-
+      {{
+        netbox_vm_check.json.results[0].id
+        if netbox_vm_check.json.count > 0
+        else netbox_vm_created.json.id
+      }}
+    netbox_vm_primary_ip4_id: >-
+      {{
+        netbox_vm_check.json.results[0].primary_ip4.id
+        if (netbox_vm_check.json.count > 0 and netbox_vm_check.json.results[0].primary_ip4 is not none)
+        else 0
+      }}
+
+# --- 5. Interface réseau eth0 de la VM ---
+- name: Vérifier si l'interface 'eth0' de la VM '{{ vm_hostname }}' existe
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/virtualization/interfaces/?virtual_machine_id={{ netbox_vm_id | int }}&name=eth0"
+    method: GET
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Accept: "application/json"
+  register: netbox_iface_check
+  changed_when: false
+
+- name: Créer l'interface 'eth0' sur la VM '{{ vm_hostname }}'
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/virtualization/interfaces/"
+    method: POST
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Content-Type: "application/json"
+    body_format: json
+    body:
+      virtual_machine: "{{ netbox_vm_id | int }}"
+      name: "eth0"
+      enabled: true
+    status_code: 201
+  register: netbox_iface_created
+  when: netbox_iface_check.json.count == 0
+  changed_when: true
+
+- name: Enregistrer l'identifiant de l'interface réseau
+  ansible.builtin.set_fact:
+    netbox_iface_id: >-
+      {{
+        netbox_iface_check.json.results[0].id
+        if netbox_iface_check.json.count > 0
+        else netbox_iface_created.json.id
+      }}
+
+# --- 6. Adresse IP IPAM ---
+- name: Vérifier si l'adresse IP '{{ vm_ip }}/{{ vm_cidr_prefix }}' existe dans l'IPAM Netbox
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/ipam/ip-addresses/?address={{ vm_ip }}/{{ vm_cidr_prefix }}"
+    method: GET
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Accept: "application/json"
+  register: netbox_ip_check
+  changed_when: false
+
+- name: Déclarer l'adresse IP '{{ vm_ip }}/{{ vm_cidr_prefix }}' ({{ vm_hostname }}.{{ infra_domain }}) dans Netbox
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/ipam/ip-addresses/"
+    method: POST
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Content-Type: "application/json"
+    body_format: json
+    body:
+      address: "{{ vm_ip }}/{{ vm_cidr_prefix }}"
+      status: "active"
+      dns_name: "{{ vm_hostname }}.{{ infra_domain }}"
+      assigned_object_type: "virtualization.vminterface"
+      assigned_object_id: "{{ netbox_iface_id | int }}"
+      description: "Adresse IP principale de la VM d'infrastructure"
+    status_code: 201
+  register: netbox_ip_created
+  when: netbox_ip_check.json.count == 0
+  changed_when: true
+
+- name: Enregistrer l'identifiant de l'adresse IP Netbox
+  ansible.builtin.set_fact:
+    netbox_ip_id: >-
+      {{
+        netbox_ip_check.json.results[0].id
+        if netbox_ip_check.json.count > 0
+        else netbox_ip_created.json.id
+      }}
+
+- name: Définir '{{ vm_ip }}/{{ vm_cidr_prefix }}' comme IPv4 principale de la VM '{{ vm_hostname }}'
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/virtualization/virtual-machines/{{ netbox_vm_id | int }}/"
+    method: PATCH
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Content-Type: "application/json"
+    body_format: json
+    body:
+      primary_ip4: "{{ netbox_ip_id | int }}"
+    status_code: 200
+  when: (netbox_vm_primary_ip4_id | int) != (netbox_ip_id | int)
+  changed_when: true

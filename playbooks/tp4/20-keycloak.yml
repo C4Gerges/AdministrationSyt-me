@@ -1,0 +1,115 @@
+---
+# =============================================================================
+# TP4 — Étape 1 : Déploiement de Keycloak (mode production) et PostgreSQL
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp4/20-keycloak.yml --ask-vault-pass
+#
+# Keycloak (fournisseur d'identité OIDC/SAML) et sa base PostgreSQL tournent en
+# Podman rootless dans le réseau partagé infra_net.
+# Keycloak est publié par Traefik sur keycloak.tp.lan:8080 : navigateurs et
+# applications (oauth2-proxy) l'appellent par la même URL, qui est aussi
+# l'émetteur (« iss ») inscrit dans les jetons OIDC.
+
+- name: "TP4 / Étape 1 — Déploiement de Keycloak et de sa base PostgreSQL"
+  hosts: cible
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+    - ../../group_vars/all/tp4.yml
+    - ../../group_vars/vault.yml
+
+  tasks:
+    - name: Vérifier que les secrets Keycloak sont présents dans Ansible Vault
+      ansible.builtin.assert:
+        that:
+          - vault_keycloak_admin_password is defined and (vault_keycloak_admin_password | length) >= 8
+          - vault_keycloak_db_password is defined and (vault_keycloak_db_password | length) >= 8
+        fail_msg: >-
+          Les variables vault_keycloak_admin_password et vault_keycloak_db_password
+          doivent être définies dans group_vars/vault.yml (voir group_vars/vault.yml.example).
+        quiet: true
+
+    - name: S'assurer que le réseau Podman partagé ({{ podman_network_name }}) existe
+      containers.podman.podman_network:
+        name: "{{ podman_network_name }}"
+        state: present
+
+    - name: Volume persistant pour la base PostgreSQL de Keycloak
+      containers.podman.podman_volume:
+        name: keycloak-postgres-data
+        state: present
+
+    - name: Base de données PostgreSQL de Keycloak
+      containers.podman.podman_container:
+        name: keycloak-postgres
+        image: "{{ images_appli.postgres }}"
+        network: "{{ podman_network_name }}"
+        state: started
+        restart_policy: always
+        env:
+          POSTGRES_DB: keycloak
+          POSTGRES_USER: keycloak
+          POSTGRES_PASSWORD: "{{ keycloak_db_password }}"
+        volumes:
+          - "keycloak-postgres-data:/var/lib/postgresql/data"
+      no_log: true
+
+    - name: Attendre que PostgreSQL accepte les connexions
+      ansible.builtin.command: podman exec keycloak-postgres pg_isready -U keycloak -d keycloak
+      register: kc_pg_ready
+      until: kc_pg_ready.rc == 0
+      retries: 30
+      delay: 2
+      changed_when: false
+
+    - name: Conteneur Keycloak (mode production, derrière Traefik, DNS bind9)
+      containers.podman.podman_container:
+        name: keycloak
+        image: "{{ images_appli.keycloak }}"
+        network: "{{ podman_network_name }}"
+        # bind9 pour résoudre ipa.tp.lan (fédération LDAP à l'étape 2)
+        dns: ["{{ vm_ip }}"]
+        state: started
+        restart_policy: always
+        command: start
+        env:
+          KC_DB: postgres
+          KC_DB_URL: jdbc:postgresql://keycloak-postgres/keycloak
+          KC_DB_USERNAME: keycloak
+          KC_DB_PASSWORD: "{{ keycloak_db_password }}"
+          # URL publique, inscrite dans les jetons (issuer) et dans les redirections
+          KC_HOSTNAME: "{{ keycloak_url }}"
+          # HTTP en clair derrière Traefik, qui transmet l'hôte et le schéma d'origine
+          KC_HTTP_ENABLED: "true"
+          KC_PROXY_HEADERS: xforwarded
+          KC_HEALTH_ENABLED: "true"
+          KC_METRICS_ENABLED: "true"
+          # Compte d'administration initial, créé au premier démarrage seulement
+          KC_BOOTSTRAP_ADMIN_USERNAME: "{{ keycloak_admin }}"
+          KC_BOOTSTRAP_ADMIN_PASSWORD: "{{ keycloak_admin_password }}"
+          # Mémoire bornée : la JVM prendrait sinon une part de la RAM de toute la VM
+          JAVA_OPTS_KC_HEAP: "{{ keycloak_jvm_heap }}"
+        labels:
+          traefik.enable: "true"
+          traefik.http.routers.keycloak.rule: "Host(`{{ keycloak_fqdn }}`)"
+          traefik.http.routers.keycloak.entrypoints: web
+          traefik.http.services.keycloak.loadbalancer.server.port: "8080"
+      no_log: true
+
+    # Premier démarrage : construction de la configuration puis création du schéma (1 à 2 min)
+    - name: Attendre que Keycloak réponde sur le document de découverte OIDC (master)
+      ansible.builtin.uri:
+        url: "{{ keycloak_url }}/realms/master/.well-known/openid-configuration"
+        status_code: 200
+      register: kc_discovery
+      until: kc_discovery.status == 200
+      retries: 60
+      delay: 5
+      changed_when: false
+
+    - name: Afficher les URL de Keycloak
+      ansible.builtin.debug:
+        msg:
+          - "Console d'administration : {{ keycloak_url }}/admin/"
+          - "Découverte OIDC (master) : {{ keycloak_url }}/realms/master/.well-known/openid-configuration"

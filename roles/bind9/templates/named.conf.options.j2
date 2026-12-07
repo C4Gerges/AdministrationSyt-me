@@ -1,0 +1,37 @@
+// =============================================================================
+// Configuration globale BIND9 (/etc/bind/named.conf.options) — Généré par Ansible
+// =============================================================================
+
+acl "trusted" {
+    127.0.0.0/8;
+{% if vm_ip != '127.0.0.1' %}
+    {{ vm_ip }}/32;
+{% endif %}
+    localnets;
+};
+
+options {
+    directory "/var/cache/bind";
+
+    // Autoriser la récursion uniquement pour la VM et le réseau local de confiance
+    recursion yes;
+    allow-recursion { trusted; };
+    allow-query { any; };
+
+    // Écouter explicitement sur 127.0.0.1 et l'IP de la VM (évite tout conflit
+    // avec le stub resolver 127.0.0.53 de systemd-resolved)
+    listen-on port 53 { 127.0.0.1;{% if vm_ip != '127.0.0.1' %} {{ vm_ip }};{% endif %} };
+    listen-on-v6 { none; };
+
+    // Relais DNS externes pour continuer à résoudre Internet lorsque la VM
+    // (et le tunnel SSH SOCKS) interroge bind9
+    forwarders {
+{% for fwd in dns_forwarders %}
+        {{ fwd }};
+{% endfor %}
+    };
+    forward first;
+
+    // Désactiver DNSSEC strict pour la zone privée interne non signée (.tp.lan)
+    dnssec-validation no;
+};

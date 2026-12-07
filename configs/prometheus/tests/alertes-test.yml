@@ -1,0 +1,180 @@
+# =============================================================================
+# Tests unitaires des règles d'alerte Prometheus (promtool test rules)
+# =============================================================================
+# Exécutés automatiquement par Ansible avant tout déploiement de règles !
+# Commande manuelle :
+#   podman run --rm --entrypoint promtool \
+#     -v ./configs/prometheus:/etc/prometheus:ro \
+#     docker.io/prom/prometheus:v3.15.1 \
+#     test rules /etc/prometheus/tests/alertes-test.yml
+
+rule_files:
+  - ../regles/alertes.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ---------------------------------------------------------------------------
+  # Test 1 : CibleInjoignable (for: 1m)
+  # La cible tombe à t = 3 min : PENDING à 3m, FIRING à 5m.
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'up{job="node", instance="vm1"}'
+        values: "1 1 1 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: CibleInjoignable
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: CibleInjoignable
+        exp_alerts:
+          - exp_labels:
+              severity: critique
+              job: node
+              instance: vm1
+            exp_annotations:
+              summary: "node sur vm1 ne répond plus"
+
+  # ---------------------------------------------------------------------------
+  # Test 2 : DisquePresquePlein (for: 5m) + vérification filtre tmpfs/overlay
+  # ext4 passe sous 15 % à t = 2m -> PENDING à 5m, FIRING à 8m.
+  # tmpfs est à 5 % libre mais doit être IGNORÉ par le filtre fstype.
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'node_filesystem_size_bytes{job="node", instance="vm1", mountpoint="/", fstype="ext4"}'
+        values: "1000+0x10"
+      - series: 'node_filesystem_avail_bytes{job="node", instance="vm1", mountpoint="/", fstype="ext4"}'
+        values: "500 500 100 100 100 100 100 100 100 100 100"
+      - series: 'node_filesystem_size_bytes{job="node", instance="vm1", mountpoint="/run", fstype="tmpfs"}'
+        values: "1000+0x10"
+      - series: 'node_filesystem_avail_bytes{job="node", instance="vm1", mountpoint="/run", fstype="tmpfs"}'
+        values: "50+0x10"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: DisquePresquePlein
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: DisquePresquePlein
+        exp_alerts:
+          - exp_labels:
+              severity: avertissement
+              job: node
+              instance: vm1
+              mountpoint: "/"
+              fstype: ext4
+            exp_annotations:
+              summary: "Moins de 15 % d'espace libre sur / (vm1)"
+
+  # ---------------------------------------------------------------------------
+  # Test 3 : DisquePleinSous24h (for: 15m, predict_linear sur [6h] à +24h)
+  # Perte de 10 octets/min -> -14400 octets en 24h pour 10000 disponibles.
+  # Devient vraie à t = 1m -> PENDING à 5m, FIRING à 20m.
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'node_filesystem_avail_bytes{job="node", instance="vm1", mountpoint="/", fstype="ext4"}'
+        values: "10000-10x40"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: DisquePleinSous24h
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: DisquePleinSous24h
+        exp_alerts:
+          - exp_labels:
+              severity: avertissement
+              job: node
+              instance: vm1
+              mountpoint: "/"
+              fstype: ext4
+            exp_annotations:
+              summary: "Le disque / sur vm1 sera plein sous 24 h"
+
+  # ---------------------------------------------------------------------------
+  # Test 3b (négatif) : Disque stable -> DisquePleinSous24h ne se déclenche pas
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'node_filesystem_avail_bytes{job="node", instance="vm1", mountpoint="/", fstype="ext4"}'
+        values: "10000+0x40"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: DisquePleinSous24h
+        exp_alerts: []
+
+  # ---------------------------------------------------------------------------
+  # Test 4 : MemoireFaible (for: 5m)
+  # Mémoire disponible chute à 5 % à t = 2m -> PENDING à 5m, FIRING à 8m.
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'node_memory_MemTotal_bytes{job="node", instance="vm1"}'
+        values: "1000+0x10"
+      - series: 'node_memory_MemAvailable_bytes{job="node", instance="vm1"}'
+        values: "500 500 50 50 50 50 50 50 50 50 50"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: MemoireFaible
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: MemoireFaible
+        exp_alerts:
+          - exp_labels:
+              severity: avertissement
+              job: node
+              instance: vm1
+            exp_annotations:
+              summary: "Moins de 10 % de mémoire disponible sur vm1"
+
+  # ---------------------------------------------------------------------------
+  # Test 5 : SauvegardeEnRetard (for: 5m, > 26 h = 93600 s)
+  # La dernière sauvegarde réussie date de t = 0.
+  # À 26h (1560m) : 93600 - 0 = 93600 (non > 93600) -> pas d'alerte.
+  # À 26h1m : devient PENDING -> pas encore FIRING à 26h3m.
+  # À 26h10m : 9m écoulées >= 5m -> FIRING.
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'sauvegarde_derniere_reussite_timestamp_seconds{job="node", instance="vm1"}'
+        values: "0+0x1650"
+    alert_rule_test:
+      - eval_time: 26h
+        alertname: SauvegardeEnRetard
+        exp_alerts: []
+      - eval_time: 26h3m
+        alertname: SauvegardeEnRetard
+        exp_alerts: []
+      - eval_time: 26h10m
+        alertname: SauvegardeEnRetard
+        exp_alerts:
+          - exp_labels:
+              severity: critique
+              job: node
+              instance: vm1
+            exp_annotations:
+              summary: "La dernière sauvegarde réussie sur vm1 date de plus de 26 h"
+
+  # ---------------------------------------------------------------------------
+  # Test 6 : AucuneCibleNode (absent(up{job="node"}), for: 2m)
+  # Si le DNS ne renvoie plus aucune cible, up{job="node"} n'existe plus :
+  # CibleInjoignable NE se déclenche PAS, mais AucuneCibleNode SI !
+  # ---------------------------------------------------------------------------
+  - interval: 1m
+    input_series: []
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: AucuneCibleNode
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: CibleInjoignable
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: AucuneCibleNode
+        exp_alerts:
+          - exp_labels:
+              severity: critique
+              job: node
+            exp_annotations:
+              summary: "Aucune cible node_exporter détectée (vérifier la découverte DNS SRV)"

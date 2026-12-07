@@ -1,0 +1,32 @@
+# =============================================================================
+# Configuration Alertmanager — Générée par Ansible (TP3 / Étape 4)
+# =============================================================================
+# Validée avant déploiement par : amtool check-config /etc/alertmanager/alertmanager.yml
+
+global:
+  resolve_timeout: 5m
+  smtp_smarthost: '{{ alertmanager_smtp_smarthost }}'
+  smtp_from: '{{ alertmanager_smtp_from }}'
+  smtp_require_tls: false
+
+route:
+  receiver: 'equipe-infra'
+  group_by: ['alertname', 'instance']
+  group_wait: {{ alertmanager_group_wait }}
+  group_interval: {{ alertmanager_group_interval }}
+  repeat_interval: {{ alertmanager_repeat_interval }}
+
+receivers:
+  - name: 'equipe-infra'
+    email_configs:
+      - to: '{{ alertmanager_email_to }}'
+        send_resolved: true
+
+# Règle d'inhibition : si une machine est injoignable (CibleInjoignable),
+# faire taire tous les avertissements provenant de cette même machine.
+inhibit_rules:
+  - source_matchers:
+      - alertname="CibleInjoignable"
+    target_matchers:
+      - severity="avertissement"
+    equal: ['instance']

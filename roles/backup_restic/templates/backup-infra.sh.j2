@@ -1,0 +1,119 @@
+#!/bin/bash
+# =============================================================================
+# Script de sauvegarde automatisée — Netbox (pg_dump) + FreeIPA (ipa-backup)
+# Déployé par Ansible (rôle backup_restic) — Compatible exécution cron (env -i)
+# =============================================================================
+set -euo pipefail
+
+# Environnement explicite indispensable pour cron + Podman rootless
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export HOME="${HOME:-{{ ansible_facts['user_dir'] }}}"
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+
+export RESTIC_REPOSITORY="{{ restic_repo_path }}"
+export RESTIC_PASSWORD_FILE="{{ restic_password_file }}"
+
+STAGING_DIR="{{ backup_staging_dir }}"
+LOCK_FILE="${HOME}/.cache/backup-infra.lock"
+LATEST_IPA_BACKUP=""
+
+log() {
+    printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
+}
+
+cleanup() {
+    rm -rf "${STAGING_DIR}"
+}
+trap cleanup EXIT
+
+mkdir -p "${HOME}/.cache"
+
+# Verrou anti-chevauchement si une sauvegarde précédente tourne encore
+exec 9>"${LOCK_FILE}"
+if ! flock -n 9; then
+    log "ERREUR : une sauvegarde est déjà en cours (${LOCK_FILE}). Abandon."
+    exit 1
+fi
+
+log "=== Début de la sauvegarde infrastructure (Netbox + FreeIPA) ==="
+
+# Préparer une zone temporaire propre et restreinte (permissions 0700)
+rm -rf "${STAGING_DIR}"
+mkdir -p "${STAGING_DIR}/netbox" "${STAGING_DIR}/freeipa"
+chmod 700 "${STAGING_DIR}"
+
+# -----------------------------------------------------------------------------
+# 1. Export cohérent de la base PostgreSQL de Netbox (pg_dump)
+# -----------------------------------------------------------------------------
+log "1/4 Export PostgreSQL de Netbox (conteneur netbox-postgres)..."
+podman exec netbox-postgres pg_dump \
+    -U "{{ netbox_db_user }}" \
+    -d "{{ netbox_db_name }}" \
+    --clean --if-exists --no-owner \
+    > "${STAGING_DIR}/netbox/netbox.sql"
+
+if [ ! -s "${STAGING_DIR}/netbox/netbox.sql" ]; then
+    log "ERREUR : le dump SQL Netbox est vide."
+    exit 1
+fi
+log "    Dump Netbox terminé ($(du -h "${STAGING_DIR}/netbox/netbox.sql" | awk '{print $1}'))."
+
+# -----------------------------------------------------------------------------
+# 2. Sauvegarde à chaud des données FreeIPA (ipa-backup --data --online)
+# -----------------------------------------------------------------------------
+log "2/4 Sauvegarde des données FreeIPA (conteneur freeipa : LDAP, CA, Kerberos)..."
+podman exec freeipa ipa-backup --data --online
+
+LATEST_IPA_BACKUP="$(podman exec freeipa sh -c 'ls -1dt /var/lib/ipa/backup/ipa-data-* | head -n 1')"
+if [ -z "${LATEST_IPA_BACKUP}" ]; then
+    log "ERREUR : aucun répertoire de sauvegarde trouvé dans /var/lib/ipa/backup."
+    exit 1
+fi
+
+log "    Copie de ${LATEST_IPA_BACKUP} vers l'hôte..."
+podman cp "freeipa:${LATEST_IPA_BACKUP}" "${STAGING_DIR}/freeipa/"
+log "    Sauvegarde FreeIPA récupérée ($(du -sh "${STAGING_DIR}/freeipa" | awk '{print $1}'))."
+
+# -----------------------------------------------------------------------------
+# 3. Envoi chiffré et dédupliqué dans le dépôt Restic
+# -----------------------------------------------------------------------------
+log "3/4 Envoi vers le dépôt Restic (${RESTIC_REPOSITORY})..."
+restic backup "${STAGING_DIR}/netbox" "${STAGING_DIR}/freeipa" \
+    --tag infra \
+    --tag netbox \
+    --tag freeipa
+
+# Nettoyage de l'archive temporaire dans le conteneur FreeIPA une fois dans Restic
+podman exec freeipa rm -rf "${LATEST_IPA_BACKUP}"
+log "    Archive temporaire supprimée dans le conteneur FreeIPA."
+
+# -----------------------------------------------------------------------------
+# 4. Politique de rétention et libération d'espace (forget --prune)
+# -----------------------------------------------------------------------------
+log "4/4 Application de la politique de rétention (daily={{ restic_keep_daily }}, weekly={{ restic_keep_weekly }}, monthly={{ restic_keep_monthly }})..."
+restic forget --prune \
+    --keep-daily "{{ restic_keep_daily }}" \
+    --keep-weekly "{{ restic_keep_weekly }}" \
+    --keep-monthly "{{ restic_keep_monthly }}"
+
+# -----------------------------------------------------------------------------
+# 5. TP3 : Publication atomique de la métrique Prometheus (collecteur textfile)
+#    Exécuté uniquement ici (tout à la fin, grâce à set -euo pipefail) si et
+#    seulement si toutes les étapes précédentes ont réussi.
+# -----------------------------------------------------------------------------
+TEXTFILE_DIR="{{ node_exporter_textfile_dir | default('/var/lib/node_exporter/textfile_collector') }}"
+if [ -d "${TEXTFILE_DIR}" ] && [ -w "${TEXTFILE_DIR}" ]; then
+    PROM_FILE="${TEXTFILE_DIR}/sauvegarde.prom"
+    PROM_TMP="${PROM_FILE}.tmp.$$"
+    cat <<EOF > "${PROM_TMP}"
+# HELP sauvegarde_derniere_reussite_timestamp_seconds Horodatage Unix de la derniere sauvegarde reussie (Restic)
+# TYPE sauvegarde_derniere_reussite_timestamp_seconds gauge
+sauvegarde_derniere_reussite_timestamp_seconds $(date +%s)
+EOF
+    chmod 0644 "${PROM_TMP}"
+    mv -f "${PROM_TMP}" "${PROM_FILE}"
+    log "Métrique Prometheus publiée atomiquement dans ${PROM_FILE}."
+fi
+
+log "=== Sauvegarde terminée avec succès ==="

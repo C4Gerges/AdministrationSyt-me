@@ -1,0 +1,16 @@
+---
+# =============================================================================
+# TP2 — Étape 6 : Sauvegarde automatisée chiffrée (Restic + cron nocturne)
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp2/60-sauvegarde.yml --ask-vault-pass
+# (Ajoutez -K si votre utilisateur nécessite un mot de passe sudo)
+
+- name: "TP2 / Étape 6 — Installation et planification des sauvegardes Restic (Netbox + FreeIPA)"
+  hosts: cible
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+    - ../../group_vars/vault.yml
+  roles:
+    - role: backup_restic

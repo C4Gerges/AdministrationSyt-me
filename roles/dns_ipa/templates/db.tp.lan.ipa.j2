@@ -1,0 +1,17 @@
+; =============================================================================
+; Extension DNS TP2 (FreeIPA) — Généré par Ansible (rôle dns_ipa)
+; Inclus via $INCLUDE depuis {{ bind_zone_file }} (non écrasé par Netbox)
+; =============================================================================
+
+; --- Enregistrement A explicite du serveur FreeIPA ---
+{{ "%-24s" | format(ipa_hostname) }} IN  A       {{ vm_ip }}
+
+; --- Enregistrements SRV (découverte automatique LDAP & Kerberos) ---
+{% for srv in ipa_dns_srv_records %}
+{{ "%-24s" | format(srv.name) }} IN  SRV     {{ srv.priority }} {{ srv.weight }} {{ srv.port }} {{ srv.target }}
+{% endfor %}
+
+; --- Enregistrements TXT (royaume Kerberos) ---
+{% for txt in ipa_dns_txt_records %}
+{{ "%-24s" | format(txt.name) }} IN  TXT     "{{ txt.value }}"
+{% endfor %}

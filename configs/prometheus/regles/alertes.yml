@@ -1,0 +1,76 @@
+# =============================================================================
+# Règles d'alerte Prometheus — TP3 (fichier statique déployé par copy, PAS template)
+# =============================================================================
+# NOTE IMPORTANTE : Ce fichier est copié tel quel par Ansible (ansible.builtin.copy)
+# afin que la syntaxe Go-template de Prometheus ({{ $labels.instance }}) ne soit
+# JAMAIS interprétée par le moteur Jinja2 d'Ansible.
+# Validation : promtool check rules regles/alertes.yml
+# Tests      : promtool test rules tests/alertes-test.yml
+
+groups:
+  - name: infrastructure
+    rules:
+      # 1. Cible injoignable depuis plus d'une minute
+      - alert: CibleInjoignable
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: critique
+        annotations:
+          summary: "{{ $labels.job }} sur {{ $labels.instance }} ne répond plus"
+
+      # 2. Moins de 15 % d'espace disque libre sur un vrai système de fichiers
+      - alert: DisquePresquePlein
+        expr: >-
+          (
+            node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|devtmpfs|ramfs|autofs|nsfs|fuse.*"}
+            /
+            node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|devtmpfs|ramfs|autofs|nsfs|fuse.*"}
+          ) < 0.15
+        for: 5m
+        labels:
+          severity: avertissement
+        annotations:
+          summary: "Moins de 15 % d'espace libre sur {{ $labels.mountpoint }} ({{ $labels.instance }})"
+
+      # 3. Disque plein dans moins de 24 h au rythme des 6 dernières heures
+      - alert: DisquePleinSous24h
+        expr: >-
+          predict_linear(
+            node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|devtmpfs|ramfs|autofs|nsfs|fuse.*"}[6h],
+            24 * 3600
+          ) < 0
+          and
+          node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|devtmpfs|ramfs|autofs|nsfs|fuse.*"} > 0
+        for: 15m
+        labels:
+          severity: avertissement
+        annotations:
+          summary: "Le disque {{ $labels.mountpoint }} sur {{ $labels.instance }} sera plein sous 24 h"
+
+      # 4. Moins de 10 % de mémoire disponible
+      - alert: MemoireFaible
+        expr: (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) < 0.10
+        for: 5m
+        labels:
+          severity: avertissement
+        annotations:
+          summary: "Moins de 10 % de mémoire disponible sur {{ $labels.instance }}"
+
+      # 5. Dernière sauvegarde Restic réussie datant de plus de 26 heures
+      - alert: SauvegardeEnRetard
+        expr: (time() - sauvegarde_derniere_reussite_timestamp_seconds) > (26 * 3600)
+        for: 5m
+        labels:
+          severity: critique
+        annotations:
+          summary: "La dernière sauvegarde réussie sur {{ $labels.instance }} date de plus de 26 h"
+
+      # 6. Sécurité DNS SD : aucune cible node_exporter découverte (up{job="node"} absente)
+      - alert: AucuneCibleNode
+        expr: absent(up{job="node"})
+        for: 2m
+        labels:
+          severity: critique
+        annotations:
+          summary: "Aucune cible node_exporter détectée (vérifier la découverte DNS SRV)"

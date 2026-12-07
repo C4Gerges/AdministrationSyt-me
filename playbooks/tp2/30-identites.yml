@@ -1,0 +1,90 @@
+---
+# =============================================================================
+# TP2 — Étape 2 : Groupes, utilisateurs et clés SSH gérés comme du code
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp2/30-identites.yml --ask-vault-pass
+
+# Play 1 : Les clés SSH de test sont générées sur la VM ; leur partie publique
+# est ensuite poussée dans FreeIPA, et SSSD la fournit à sshd (AuthorizedKeysCommand).
+- name: "TP2 / Étape 2a — Génération des paires de clés SSH de test sur la VM"
+  hosts: cible
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+    - ../../group_vars/vault.yml
+
+  tasks:
+    - name: Vérifier que les secrets Vault FreeIPA sont présents
+      ansible.builtin.assert:
+        that:
+          - vault_ipa_admin_password is defined and (vault_ipa_admin_password | length) >= 8
+          - vault_ipa_users_password is defined and (vault_ipa_users_password | length) >= 8
+        fail_msg: >-
+          Variables vault_ipa_admin_password ou vault_ipa_users_password absentes/invalides
+          dans group_vars/vault.yml.
+        quiet: true
+
+    - name: S'assurer que le répertoire ~/.ssh existe avec des permissions strictes (0700)
+      ansible.builtin.file:
+        path: "~/.ssh"
+        state: directory
+        mode: "0700"
+
+    - name: Générer les paires de clés SSH Ed25519 de test (une par utilisateur)
+      community.crypto.openssh_keypair:
+        path: "~/.ssh/tp2_{{ item.name }}"
+        type: ed25519
+        mode: "0600"
+      loop: "{{ ipa_users }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+# Play 2 : Pilotage direct de FreeIPA via le plugin de connexion containers.podman.podman
+# (ansible_remote_tmp=/tmp/.ansible-tmp défini dans inventories/hosts.ini pour read_only=true).
+- name: "TP2 / Étape 2b — Provisionnement des groupes, utilisateurs et clés SSH dans FreeIPA"
+  hosts: ipa
+  gather_facts: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+    - ../../group_vars/vault.yml
+  module_defaults:
+    group/freeipa.ansible_freeipa.modules:
+      ipaadmin_password: "{{ ipa_admin_password }}"
+
+  tasks:
+    - name: Créer les groupes FreeIPA
+      freeipa.ansible_freeipa.ipagroup:
+        name: "{{ item.name }}"
+        description: "{{ item.description }}"
+        state: present
+      loop: "{{ ipa_groups }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Créer les utilisateurs FreeIPA avec leurs clés SSH publiques
+      freeipa.ansible_freeipa.ipauser:
+        name: "{{ item.name }}"
+        first: "{{ item.first }}"
+        last: "{{ item.last }}"
+        password: "{{ ipa_users_password }}"
+        update_password: on_create
+        # Un mot de passe fixé par l'admin est expiré par défaut (changement imposé
+        # à la 1re connexion) ; on repousse l'expiration pour permettre les tests automatisés.
+        passwordexpiration: "2030-01-01 00:00:00"
+        sshpubkey:
+          - "{{ lookup('file', lookup('env', 'HOME') ~ '/.ssh/tp2_' ~ item.name ~ '.pub') }}"
+        state: present
+      loop: "{{ ipa_users }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Associer les utilisateurs à leurs groupes respectifs
+      freeipa.ansible_freeipa.ipagroup:
+        name: "{{ item.name }}"
+        user: "{{ ipa_users | selectattr('group', 'eq', item.name) | map(attribute='name') | list }}"
+        action: member
+        state: present
+      loop: "{{ ipa_groups }}"
+      loop_control:
+        label: "{{ item.name }}"

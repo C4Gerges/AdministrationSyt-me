@@ -1,0 +1,15 @@
+---
+# =============================================================================
+# TP3 — Étape 1 : Métriques Traefik + Déploiement de Prometheus (rootless)
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp3/10-prometheus.yml
+
+- name: "TP3 / Étape 1 — Activation des métriques Traefik et déploiement de Prometheus"
+  hosts: cible
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+  roles:
+    - role: traefik
+    - role: prometheus

@@ -1,0 +1,54 @@
+---
+# =============================================================================
+# Variables globales du TP4 — Déployer une application moderne (partie 1)
+# =============================================================================
+# Un site statique construit en image (nginx-unprivileged, lecture seule, SSI),
+# un fournisseur d'identité (Keycloak 26) adossé à l'annuaire FreeIPA (TP2),
+# et oauth2-proxy qui protège le site via le middleware forwardAuth de Traefik.
+#
+# Tous les secrets associés sont stockés EXCLUSIVEMENT dans group_vars/vault.yml
+# (chiffré en AES-256 via Ansible Vault).
+
+# Répertoire de travail sur l'hôte pour les sources copiées avant construction
+appli_dir: "{{ ansible_facts['user_dir'] }}/appli"
+
+# Images de conteneur figées (versions du sujet TP4)
+images_appli:
+  nginx: "docker.io/nginxinc/nginx-unprivileged:1.31.7-alpine"
+  keycloak: "quay.io/keycloak/keycloak:26.8.1"
+  # Même image que la base de Netbox (TP1) : rien de plus à télécharger
+  postgres: "docker.io/library/postgres:15-alpine"
+  oauth2_proxy: "quay.io/oauth2-proxy/oauth2-proxy:v7.15.5"
+
+# --- Étape 0 : Site statique interne ---
+site_fqdn: "site.{{ domaine }}"
+site_url: "http://{{ site_fqdn }}:{{ traefik_web_port }}"
+site_image_name: "localhost/site-portail"
+# 'auto' active le middleware Traefik auth-portail@docker dès que le conteneur
+# oauth2-proxy existe (permet de valider l'étape 0 sans auth, puis d'activer
+# automatiquement la protection à l'étape 3 tout en restant idempotent).
+site_auth_enabled: "auto"
+
+# --- Étape 1 : Keycloak (fournisseur d'identité OIDC) ---
+keycloak_fqdn: "keycloak.{{ domaine }}"
+keycloak_url: "http://{{ keycloak_fqdn }}:{{ traefik_web_port }}"
+keycloak_realm: "tp"
+keycloak_admin: "admin"
+keycloak_admin_password: "{{ vault_keycloak_admin_password }}"
+keycloak_db_password: "{{ vault_keycloak_db_password }}"
+keycloak_jvm_heap: "-Xms256m -Xmx512m"
+
+# --- Étape 2 : Fédération LDAP FreeIPA (compte de service en lecture seule) ---
+ipa_base_dn: "{{ domaine.split('.') | map('regex_replace', '^', 'dc=') | join(',') }}"
+ipa_keycloak_bind_dn: "uid=keycloak,cn=sysaccounts,cn=etc,{{ ipa_base_dn }}"
+ipa_keycloak_password: "{{ vault_ipa_keycloak_password }}"
+keycloak_ldap_federation_name: "freeipa-ldap"
+
+# --- Étape 3 : Client OIDC et oauth2-proxy ---
+portail_client_id: "portail"
+portail_client_secret: "{{ vault_portail_client_secret }}"
+oauth2_proxy_cookie_secret: "{{ vault_oauth2_proxy_cookie_secret }}"
+# Groupes FreeIPA autorisés sur le site (les stagiaires n'y ont pas accès)
+portail_groupes_autorises:
+  - admins-infra
+  - devs

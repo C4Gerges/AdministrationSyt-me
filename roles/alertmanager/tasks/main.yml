@@ -1,0 +1,140 @@
+---
+# =============================================================================
+# Rôle alertmanager — TP3 / Étape 4 : Alertmanager + Mailpit (SMTP + Web UI)
+# =============================================================================
+
+- name: Créer les répertoires de staging et de production Alertmanager
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ monitoring_base_dir }}/alertmanager-staging"
+    - "{{ monitoring_base_dir }}/alertmanager"
+  become: false
+
+# --- 1. Mailpit (faux serveur SMTP :1025 + interface web :8025) ---
+- name: Déployer le conteneur Mailpit (rootless, réseau {{ podman_network_name }})
+  containers.podman.podman_container:
+    name: mailpit
+    image: "{{ mailpit_image }}"
+    state: started
+    restart_policy: always
+    network:
+      - "{{ podman_network_name }}"
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.mailpit.rule: "Host(`{{ mailpit_hostname }}`)"
+      traefik.http.routers.mailpit.entrypoints: "web"
+      traefik.http.services.mailpit.loadbalancer.server.port: "8025"
+  become: false
+
+# --- 2. Validation Alertmanager avec amtool AVANT déploiement ---
+- name: Générer alertmanager.yml dans le répertoire de staging
+  ansible.builtin.template:
+    src: alertmanager.yml.j2
+    dest: "{{ monitoring_base_dir }}/alertmanager-staging/alertmanager.yml"
+    mode: "0644"
+  become: false
+
+- name: Valider alertmanager.yml avec amtool check-config avant déploiement
+  ansible.builtin.command:
+    argv:
+      - podman
+      - run
+      - --rm
+      - --entrypoint
+      - amtool
+      - -v
+      - "{{ monitoring_base_dir }}/alertmanager-staging:/etc/alertmanager:ro"
+      - "{{ alertmanager_image }}"
+      - check-config
+      - /etc/alertmanager/alertmanager.yml
+  register: amtool_check
+  changed_when: false
+  become: false
+
+- name: Déployer la configuration validée alertmanager.yml dans le répertoire monté
+  ansible.builtin.copy:
+    src: "{{ monitoring_base_dir }}/alertmanager-staging/alertmanager.yml"
+    dest: "{{ monitoring_base_dir }}/alertmanager/alertmanager.yml"
+    remote_src: true
+    mode: "0644"
+  register: am_cfg_deployed
+  become: false
+
+# --- 3. Volume nommé et conteneur Alertmanager ---
+- name: S'assurer que le volume nommé alertmanager-data existe
+  containers.podman.podman_volume:
+    name: alertmanager-data
+    state: present
+  become: false
+
+- name: Déployer le conteneur Alertmanager (rootless, réseau {{ podman_network_name }})
+  containers.podman.podman_container:
+    name: alertmanager
+    image: "{{ alertmanager_image }}"
+    state: started
+    restart_policy: always
+    network:
+      - "{{ podman_network_name }}"
+    volumes:
+      - "{{ monitoring_base_dir }}/alertmanager:/etc/alertmanager:ro"
+      - "alertmanager-data:/alertmanager"
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+      - "--web.external-url=http://{{ alertmanager_hostname }}:{{ traefik_web_port }}"
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.alertmanager.rule: "Host(`{{ alertmanager_hostname }}`)"
+      traefik.http.routers.alertmanager.entrypoints: "web"
+      traefik.http.services.alertmanager.loadbalancer.server.port: "9093"
+  register: am_container
+  become: false
+
+# --- 4. Vérifications et rechargement à chaud sécurisé (sans code de sortie 2 !) ---
+- name: Attendre que Mailpit réponde via Traefik (http://{{ mailpit_hostname }}:{{ traefik_web_port }})
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/"
+    headers:
+      Host: "{{ mailpit_hostname }}"
+    status_code: 200
+  register: mailpit_check
+  retries: 15
+  delay: 2
+  until: mailpit_check.status == 200
+  changed_when: false
+  become: false
+
+- name: Attendre qu'Alertmanager soit prêt (/-/ready -> HTTP 200 via Traefik)
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/-/ready"
+    headers:
+      Host: "{{ alertmanager_hostname }}"
+    status_code: 200
+  register: am_ready_check
+  retries: 15
+  delay: 2
+  until: am_ready_check.status == 200
+  changed_when: false
+  become: false
+
+- name: Recharger Alertmanager à chaud via POST /-/reload (uniquement si déjà démarré)
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/-/reload"
+    method: POST
+    headers:
+      Host: "{{ alertmanager_hostname }}"
+    status_code: 200
+  when:
+    - am_cfg_deployed.changed | default(false)
+    - not (am_container.changed | default(false))
+  changed_when: true
+  become: false
+
+- name: Afficher le résumé d'Alertmanager et Mailpit
+  ansible.builtin.debug:
+    msg:
+      - "Alertmanager : http://{{ alertmanager_hostname }}:{{ traefik_web_port }} (amtool check-config OK)"
+      - "Mailpit UI   : http://{{ mailpit_hostname }}:{{ traefik_web_port }} (SMTP interne : {{ alertmanager_smtp_smarthost }})"

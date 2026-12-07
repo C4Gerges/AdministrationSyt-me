@@ -1,0 +1,12 @@
+---
+infra_domain: "tp.lan"
+bind_zones_dir: "/etc/bind/zones"
+bind_zone_file: "{{ bind_zones_dir }}/db.{{ infra_domain }}"
+bind_force_reset_zone: false
+
+dns_forwarders:
+  - "1.1.1.1"
+  - "8.8.8.8"
+
+dns_cname_records: []
+dns_extra_records: []

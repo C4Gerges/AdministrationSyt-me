@@ -1,0 +1,21 @@
+---
+# =============================================================================
+# TP4 — Étape 0 : Construction de l'image du site et déploiement en lecture seule
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp4/10-site.yml
+#
+# Construit l'image du site (nginx-unprivileged + SSI) avec une étiquette basée
+# sur l'empreinte SHA-256 des sources (jamais latest), puis démarre le conteneur
+# « site » dans infra_net (lecture seule), publié par Traefik sur site.tp.lan.
+# Si oauth2-proxy est déjà présent (après l'étape 3), le middleware Traefik
+# auth-portail@docker est automatiquement activé.
+
+- name: "TP4 / Étape 0 — Construction de l'image et déploiement du site statique"
+  hosts: cible
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+    - ../../group_vars/all/tp4.yml
+  roles:
+    - role: site

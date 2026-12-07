@@ -1,0 +1,164 @@
+---
+# =============================================================================
+# Rôle netbox — Étape 4 : Pile Netbox (PostgreSQL + Redis + Netbox) rootless
+# =============================================================================
+
+- name: Vérifier que tous les secrets Vault requis pour Netbox sont présents et valides
+  ansible.builtin.assert:
+    that:
+      - vault_postgres_password is defined and (vault_postgres_password | length) >= 8
+      - vault_redis_password is defined and (vault_redis_password | length) >= 8
+      - vault_netbox_secret_key is defined and (vault_netbox_secret_key | length) >= 50
+      - vault_netbox_superuser_password is defined and (vault_netbox_superuser_password | length) >= 8
+      - vault_netbox_api_token is defined and (vault_netbox_api_token | length) >= 40
+    fail_msg: >-
+      Les variables Vault Netbox sont manquantes ou invalides dans group_vars/vault.yml.
+      Vérifiez que vault_netbox_secret_key fait >= 50 caractères et vault_netbox_api_token >= 40 caractères
+      (voir group_vars/vault.yml.example).
+    quiet: true
+
+- name: S'assurer que le réseau Podman partagé ({{ podman_network_name }}) existe
+  containers.podman.podman_network:
+    name: "{{ podman_network_name }}"
+    state: present
+  become: false
+
+- name: Créer le répertoire de configuration Netbox ({{ netbox_stack_dir }})
+  ansible.builtin.file:
+    path: "{{ netbox_stack_dir }}"
+    state: directory
+    mode: "0700"
+  become: false
+
+- name: Créer les volumes Podman persistants pour PostgreSQL, Redis et Netbox
+  containers.podman.podman_volume:
+    name: "{{ item }}"
+    state: present
+  loop:
+    - netbox-postgres-data
+    - netbox-redis-data
+    - netbox-media-files
+  become: false
+
+- name: Générer le fichier d'environnement sécurisé netbox.env (permissions 0600)
+  ansible.builtin.template:
+    src: netbox.env.j2
+    dest: "{{ netbox_stack_dir }}/netbox.env"
+    mode: "0600"
+  register: netbox_env_file
+  no_log: true
+  become: false
+
+- name: Déployer le conteneur PostgreSQL 15 pour Netbox
+  containers.podman.podman_container:
+    name: netbox-postgres
+    image: "{{ postgres_image }}"
+    state: started
+    restart_policy: always
+    network:
+      - "{{ podman_network_name }}"
+    env:
+      POSTGRES_DB: "{{ netbox_db_name }}"
+      POSTGRES_USER: "{{ netbox_db_user }}"
+      POSTGRES_PASSWORD: "{{ vault_postgres_password }}"
+    volumes:
+      - "netbox-postgres-data:/var/lib/postgresql/data"
+  no_log: true
+  become: false
+
+- name: Attendre que PostgreSQL soit prêt à accepter les connexions
+  ansible.builtin.command: >-
+    podman exec netbox-postgres pg_isready -U {{ netbox_db_user }} -d {{ netbox_db_name }}
+  register: netbox_pg_ready
+  retries: 20
+  delay: 2
+  until: netbox_pg_ready.rc == 0
+  changed_when: false
+  become: false
+
+- name: Déployer le conteneur Redis 7 pour Netbox (cache et files de tâches)
+  containers.podman.podman_container:
+    name: netbox-redis
+    image: "{{ redis_image }}"
+    state: started
+    restart_policy: always
+    network:
+      - "{{ podman_network_name }}"
+    command:
+      - "redis-server"
+      - "--appendonly"
+      - "yes"
+      - "--requirepass"
+      - "{{ vault_redis_password }}"
+    volumes:
+      - "netbox-redis-data:/data"
+  no_log: true
+  become: false
+
+- name: Attendre que Redis réponde au ping
+  ansible.builtin.command: >-
+    podman exec netbox-redis redis-cli -a {{ vault_redis_password }} ping
+  register: netbox_redis_ready
+  retries: 15
+  delay: 2
+  until: netbox_redis_ready.rc == 0 and ('PONG' in netbox_redis_ready.stdout)
+  changed_when: false
+  no_log: true
+  become: false
+
+- name: Déployer le conteneur Netbox v4.1 derrière Traefik
+  containers.podman.podman_container:
+    name: netbox
+    image: "{{ netbox_image }}"
+    state: started
+    recreate: "{{ netbox_env_file.changed }}"
+    restart_policy: always
+    network:
+      - "{{ podman_network_name }}"
+    env_file: "{{ netbox_stack_dir }}/netbox.env"
+    volumes:
+      - "netbox-media-files:/opt/netbox/netbox/media"
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.netbox.rule: "Host(`{{ netbox_hostname }}`)"
+      traefik.http.routers.netbox.entrypoints: "web"
+      traefik.http.services.netbox.loadbalancer.server.port: "8080"
+  become: false
+
+- name: Attendre que l'interface web Netbox réponde derrière Traefik (migrations DB au 1er démarrage, 1-3 min)
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/login/"
+    headers:
+      Host: "{{ netbox_hostname }}"
+    status_code: 200
+  register: netbox_login_check
+  retries: 60
+  delay: 5
+  until: netbox_login_check.status == 200
+  changed_when: false
+  become: false
+
+- name: Vérifier l'accès authentifié à l'API REST Netbox (/api/status/)
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/status/"
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Accept: "application/json"
+    status_code: 200
+  register: netbox_api_status
+  retries: 10
+  delay: 3
+  until: netbox_api_status.status == 200
+  changed_when: false
+  become: false
+
+- name: Afficher la version de Netbox opérationnelle
+  ansible.builtin.debug:
+    msg: "Netbox {{ netbox_api_status.json['netbox-version'] | default('v4.1') }} est prêt sur http://{{ netbox_hostname }}:{{ traefik_web_port }}"
+
+- name: Initialiser les objets de base dans Netbox (Site, Cluster, VM, Interface, IPAM)
+  ansible.builtin.include_tasks: seed.yml
+  when: netbox_auto_seed | bool
+  tags:
+    - netbox_seed

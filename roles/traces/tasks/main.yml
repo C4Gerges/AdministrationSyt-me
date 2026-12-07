@@ -1,0 +1,128 @@
+---
+# =============================================================================
+# Rôle traces — TP3 / Étape 6 : Traces distribuées (Grafana Tempo + HotROD)
+# =============================================================================
+
+- name: Créer le répertoire de configuration Tempo sur l'hôte
+  ansible.builtin.file:
+    path: "{{ monitoring_base_dir }}/tempo"
+    state: directory
+    mode: "0755"
+  become: false
+
+- name: Copier la configuration Tempo monolithique (configs/tempo/tempo.yml)
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../../configs/tempo/tempo.yml"
+    dest: "{{ monitoring_base_dir }}/tempo/tempo.yml"
+    mode: "0644"
+  register: tempo_cfg_deployed
+  become: false
+
+- name: S'assurer que le volume nommé tempo-data existe
+  containers.podman.podman_volume:
+    name: tempo-data
+    state: present
+  become: false
+
+# Tempo tourne sous UID/GID 10001 : on garantit les droits sur tempo-data dans
+# l'espace de noms utilisateur Podman rootless pour éviter "permission denied" sur /var/tempo/wal
+- name: Récupérer le point de montage hôte du volume tempo-data
+  ansible.builtin.command:
+    argv:
+      - podman
+      - volume
+      - inspect
+      - tempo-data
+      - --format
+      - "{{ '{{.Mountpoint}}' }}"
+  register: tempo_vol_mountpoint
+  changed_when: false
+  become: false
+
+- name: Vérifier le propriétaire UID actuel du volume tempo-data (dans l'userns Podman)
+  ansible.builtin.command:
+    argv:
+      - podman
+      - unshare
+      - stat
+      - -c
+      - "%u"
+      - "{{ tempo_vol_mountpoint.stdout | trim }}"
+  register: tempo_vol_uid
+  changed_when: false
+  become: false
+
+- name: Attribuer le volume tempo-data à l'UID/GID 10001 (utilisateur interne Tempo) si nécessaire
+  ansible.builtin.command:
+    argv:
+      - podman
+      - unshare
+      - chown
+      - -R
+      - "10001:10001"
+      - "{{ tempo_vol_mountpoint.stdout | trim }}"
+  when: (tempo_vol_uid.stdout | trim) != "10001"
+  changed_when: true
+  become: false
+
+- name: Déployer le conteneur Grafana Tempo (mode monolithique, OTLP 4317/4318, API 3200)
+  containers.podman.podman_container:
+    name: tempo
+    image: "{{ tempo_image }}"
+    state: started
+    restart_policy: always
+    network:
+      - "{{ podman_network_name }}"
+    volumes:
+      - "{{ monitoring_base_dir }}/tempo:/etc/tempo:ro"
+      - "tempo-data:/var/tempo"
+    command:
+      - "-config.file=/etc/tempo/tempo.yml"
+  register: tempo_container
+  become: false
+
+- name: Redémarrer Tempo si tempo.yml a été modifié sur un conteneur déjà actif
+  ansible.builtin.command: podman restart tempo
+  when:
+    - tempo_cfg_deployed.changed | default(false)
+    - not (tempo_container.changed | default(false))
+  changed_when: true
+  become: false
+
+- name: Déployer l'application de démonstration HotROD (commande all, export OTLP vers Tempo)
+  containers.podman.podman_container:
+    name: hotrod
+    image: "{{ hotrod_image }}"
+    state: started
+    restart_policy: always
+    network:
+      - "{{ podman_network_name }}"
+    env:
+      OTEL_EXPORTER_OTLP_ENDPOINT: "{{ tempo_otlp_http_endpoint }}"
+    command:
+      - "all"
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.hotrod.rule: "Host(`{{ hotrod_hostname }}`)"
+      traefik.http.routers.hotrod.entrypoints: "web"
+      traefik.http.services.hotrod.loadbalancer.server.port: "8080"
+  become: false
+
+- name: Vérifier que HotROD est joignable via Traefik (http://{{ hotrod_hostname }}:{{ traefik_web_port }})
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/"
+    headers:
+      Host: "{{ hotrod_hostname }}"
+    status_code: 200
+  register: hotrod_check
+  retries: 15
+  delay: 2
+  until: hotrod_check.status == 200
+  changed_when: false
+  become: false
+
+- name: Afficher le résumé de la chaîne de traces distribuées
+  ansible.builtin.debug:
+    msg:
+      - "Tempo  : actif dans {{ podman_network_name }} (OTLP gRPC :4317, OTLP HTTP :4318, API/metrics :3200)"
+      - "HotROD : http://{{ hotrod_hostname }}:{{ traefik_web_port }} (OTEL_EXPORTER_OTLP_ENDPOINT={{ tempo_otlp_http_endpoint }})"

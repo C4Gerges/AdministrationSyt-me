@@ -1,0 +1,15 @@
+# Image de base nginx sans privilèges (UID 101, écoute sur le port 8080)
+FROM docker.io/nginxinc/nginx-unprivileged:1.31.7-alpine
+
+ARG SITE_VERSION=dev
+LABEL org.opencontainers.image.title="Portail interne TP4" \
+      org.opencontainers.image.description="Site statique SSI sans code d'authentification" \
+      org.opencontainers.image.version="${SITE_VERSION}"
+
+# Configuration nginx (SSI activé, port 8080, en-têtes sans cache)
+COPY default.conf /etc/nginx/conf.d/default.conf
+
+# Contenu statique du site (page HTML avec directives SSI)
+COPY index.html /usr/share/nginx/html/index.html
+
+EXPOSE 8080

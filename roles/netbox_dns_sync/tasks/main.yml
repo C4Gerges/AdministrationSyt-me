@@ -1,0 +1,258 @@
+---
+# =============================================================================
+# Rôle netbox_dns_sync — Étape 6 : Synchronisation automatique Netbox -> BIND9
+# =============================================================================
+
+- name: Vérifier que le token API Netbox est disponible depuis Ansible Vault
+  ansible.builtin.assert:
+    that:
+      - vault_netbox_api_token is defined and (vault_netbox_api_token | length) >= 40
+    fail_msg: "Variable vault_netbox_api_token absente ou invalide dans group_vars/vault.yml."
+    quiet: true
+
+- name: Interroger l'API REST IPAM de Netbox pour récupérer toutes les adresses IP actives
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/ipam/ip-addresses/?status=active&limit=0"
+    method: GET
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Accept: "application/json"
+    status_code: 200
+  register: netbox_ipam_response
+  changed_when: false
+
+- name: Initialiser la liste temporaire des enregistrements DNS
+  ansible.builtin.set_fact:
+    dns_records_raw: []
+
+- name: Extraire les enregistrements A (IPv4 + nom d'hôte) depuis la réponse IPAM Netbox
+  ansible.builtin.set_fact:
+    dns_records_raw: "{{ dns_records_raw + [ {'hostname': clean_hostname, 'ip': clean_ip} ] }}"
+  vars:
+    clean_ip: "{{ item.address.split('/')[0] }}"
+    raw_name: >-
+      {{
+        item.dns_name
+        if (item.dns_name is defined and item.dns_name is not none and (item.dns_name | trim | length) > 0)
+        else (
+          item.assigned_object.virtual_machine.name
+          if (item.assigned_object is mapping and item.assigned_object.virtual_machine is defined and item.assigned_object.virtual_machine is not none)
+          else (
+            item.assigned_object.device.name
+            if (item.assigned_object is mapping and item.assigned_object.device is defined and item.assigned_object.device is not none)
+            else ''
+          )
+        )
+      }}
+    domain_lower: "{{ (infra_domain | trim | lower).rstrip('.') }}"
+    domain_suffix: ".{{ domain_lower }}"
+    normalized_name: "{{ (raw_name | trim | lower).rstrip('.') }}"
+    clean_hostname: >-
+      {{
+        '@'
+        if normalized_name == domain_lower
+        else (
+          normalized_name[:-(domain_suffix | length)]
+          if normalized_name.endswith(domain_suffix)
+          else normalized_name
+        )
+      }}
+  loop: "{{ netbox_ipam_response.json.results }}"
+  loop_control:
+    label: "{{ item.address }} -> {{ item.dns_name | default('sans dns_name') }}"
+  when:
+    - "':' not in clean_ip"
+    - "(clean_hostname | length) > 0"
+    - "' ' not in clean_hostname"
+
+- name: Trier et dédupliquer la liste finale des enregistrements DNS
+  ansible.builtin.set_fact:
+    dns_records: "{{ dns_records_raw | unique | sort(attribute='ip') | sort(attribute='hostname') }}"
+
+- name: Afficher les enregistrements extraits depuis Netbox
+  ansible.builtin.debug:
+    msg: "Enregistrements A extraits depuis Netbox ({{ dns_records | length }}) : {{ dns_records }}"
+
+# --- TP3 : Extraction des services Netbox (IPAM Services -> enregistrements SRV) ---
+- name: Interroger l'API REST IPAM de Netbox pour récupérer tous les services déclarés
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/ipam/services/?limit=0"
+    method: GET
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Accept: "application/json"
+    status_code: 200
+  register: netbox_services_response
+  changed_when: false
+
+- name: Initialiser la liste temporaire des enregistrements DNS SRV
+  ansible.builtin.set_fact:
+    dns_srv_records_raw: []
+
+- name: Extraire les enregistrements SRV (_<service>._<proto>) depuis les services Netbox
+  ansible.builtin.set_fact:
+    dns_srv_records_raw: >-
+      {{
+        dns_srv_records_raw + [ {
+          'name': '_' ~ svc_slug ~ '._' ~ svc_proto,
+          'priority': 0,
+          'weight': 0,
+          'port': (svc_port | int),
+          'target': fqdn_target
+        } ]
+      }}
+  vars:
+    svc: "{{ item.0 }}"
+    svc_port: "{{ item.1 | int }}"
+    svc_proto: >-
+      {{
+        (svc.protocol.value if (svc.protocol is mapping and svc.protocol.value is defined) else (svc.protocol | default('tcp')))
+        | trim | lower
+      }}
+    svc_slug: >-
+      {{
+        (svc.name | trim | lower)
+        | regex_replace('[^a-z0-9-]+', '-')
+        | regex_replace('^-+|-+$', '')
+      }}
+    raw_target: >-
+      {{
+        svc.virtual_machine.name
+        if (svc.virtual_machine is mapping and svc.virtual_machine.name is defined and svc.virtual_machine.name is not none)
+        else (
+          svc.device.name
+          if (svc.device is mapping and svc.device.name is defined and svc.device.name is not none)
+          else (
+            svc.parent.name
+            if (svc.parent is mapping and svc.parent.name is defined and svc.parent.name is not none)
+            else ''
+          )
+        )
+      }}
+    domain_lower: "{{ (infra_domain | trim | lower).rstrip('.') }}"
+    domain_suffix: ".{{ domain_lower }}"
+    norm_target: "{{ (raw_target | trim | lower).rstrip('.') }}"
+    fqdn_target: >-
+      {{
+        (norm_target ~ '.')
+        if norm_target.endswith(domain_suffix)
+        else (norm_target ~ '.' ~ domain_lower ~ '.')
+      }}
+  loop: "{{ netbox_services_response.json.results | subelements('ports', skip_missing=True) }}"
+  loop_control:
+    label: "{{ item.0.name }} (port {{ item.1 }})"
+  when:
+    - "(svc_slug | length) > 0"
+    - "(norm_target | length) > 0"
+    - "' ' not in norm_target"
+    - "svc_proto in ['tcp', 'udp']"
+
+- name: Trier et dédupliquer la liste finale des enregistrements DNS SRV
+  ansible.builtin.set_fact:
+    dns_srv_records: "{{ dns_srv_records_raw | unique | sort(attribute='target') | sort(attribute='port') | sort(attribute='name') }}"
+
+- name: Afficher les enregistrements SRV extraits depuis Netbox
+  ansible.builtin.debug:
+    msg: "Enregistrements SRV extraits depuis Netbox ({{ dns_srv_records | length }}) : {{ dns_srv_records }}"
+
+- name: Lire le fichier de zone actuel ({{ bind_zone_file }}) pour comparaison idempotente
+  ansible.builtin.slurp:
+    src: "{{ bind_zone_file }}"
+  register: existing_zone_slurp
+  failed_when: false
+  become: true
+
+- name: Extraire le contenu et le numéro de série SOA actuel
+  ansible.builtin.set_fact:
+    existing_zone_text: >-
+      {{
+        (existing_zone_slurp.content | b64decode)
+        if (existing_zone_slurp.content is defined)
+        else ''
+      }}
+    existing_serial_matches: >-
+      {{
+        ((existing_zone_slurp.content | b64decode) | regex_findall('([0-9]+)\\s*;\\s*Serial', ignorecase=True))
+        if (existing_zone_slurp.content is defined)
+        else []
+      }}
+
+- name: Déterminer le numéro de série SOA existant
+  ansible.builtin.set_fact:
+    existing_serial: >-
+      {{
+        existing_serial_matches[0]
+        if (existing_serial_matches | length > 0)
+        else ansible_facts['date_time']['epoch']
+      }}
+
+- name: Détecter si les enregistrements de la zone ont changé (comparaison à Serial constant)
+  ansible.builtin.set_fact:
+    zone_has_changed: "{{ (candidate_zone | trim) != (existing_zone_text | trim) }}"
+  vars:
+    zone_serial: "{{ existing_serial }}"
+    candidate_zone: "{{ lookup('template', 'db.tp.lan.j2') }}"
+
+- name: Calculer le numéro de série SOA final (strictement croissant uniquement si changement)
+  ansible.builtin.set_fact:
+    zone_serial: >-
+      {{
+        existing_serial
+        if (not zone_has_changed and (existing_zone_text | length) > 0)
+        else ([ (existing_serial | int) + 1, (ansible_facts['date_time']['epoch'] | int) ] | max)
+      }}
+
+- name: S'assurer que le fichier d'extension DNS TP2 ({{ bind_ipa_zone_file }}) existe avant validation
+  ansible.builtin.copy:
+    dest: "{{ bind_ipa_zone_file }}"
+    content: "; Fichier d'extension DNS TP2 (alimenté par playbooks/tp2/10-dns-ipa.yml)\n"
+    owner: root
+    group: bind
+    mode: "0644"
+    force: false
+  become: true
+  when: bind_ipa_zone_file is defined
+
+- name: Générer et valider le fichier de zone {{ bind_zone_file }} depuis Netbox
+  ansible.builtin.template:
+    src: db.tp.lan.j2
+    dest: "{{ bind_zone_file }}"
+    owner: root
+    group: bind
+    mode: "0644"
+    validate: "named-checkzone {{ infra_domain }} %s"
+  become: true
+  notify: Reload bind9 zones
+
+- name: Recharger immédiatement les zones BIND9 si le fichier a été modifié
+  ansible.builtin.meta: flush_handlers
+
+- name: Vérifier avec dig que chaque enregistrement Netbox est bien résolu par bind9
+  ansible.builtin.command: >-
+    dig @127.0.0.1 {{ infra_domain if item.hostname == '@' else (item.hostname ~ '.' ~ infra_domain) }} A +short
+  loop: "{{ dns_records }}"
+  loop_control:
+    label: "{{ infra_domain if item.hostname == '@' else (item.hostname ~ '.' ~ infra_domain) }} -> attendu: {{ item.ip }}"
+  register: dig_sync_check
+  changed_when: false
+  failed_when: item.ip not in dig_sync_check.stdout_lines
+
+- name: Vérifier avec dig que chaque enregistrement SRV Netbox est bien résolu par bind9
+  ansible.builtin.command: >-
+    dig @127.0.0.1 {{ item.name }}.{{ infra_domain }} SRV +short
+  loop: "{{ dns_srv_records }}"
+  loop_control:
+    label: "{{ item.name }}.{{ infra_domain }} -> attendu: {{ item.priority }} {{ item.weight }} {{ item.port }} {{ item.target }}"
+  register: dig_srv_sync_check
+  changed_when: false
+  failed_when: (item.priority ~ ' ' ~ item.weight ~ ' ' ~ item.port ~ ' ' ~ item.target) not in dig_srv_sync_check.stdout_lines
+  when: dns_srv_records | length > 0
+
+- name: Confirmer la réussite de la synchronisation Netbox -> BIND9
+  ansible.builtin.debug:
+    msg: >-
+      Synchronisation terminée ! {{ dns_records | length }} enregistrement(s) A et
+      {{ dns_srv_records | length }} enregistrement(s) SRV vérifié(s) avec dig
+      (Serial SOA : {{ zone_serial }}).

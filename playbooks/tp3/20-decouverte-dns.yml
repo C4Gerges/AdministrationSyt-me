@@ -1,0 +1,21 @@
+---
+# =============================================================================
+# TP3 — Étape 2 : Découverte des serveurs par DNS (Netbox Services -> BIND9 SRV -> Prometheus)
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp3/20-decouverte-dns.yml --ask-vault-pass
+# (Ajoutez -K si sudo demande un mot de passe)
+# Pour déclarer une VM voisine comme du code lors de la démo :
+#   ansible-playbook playbooks/tp3/20-decouverte-dns.yml --ask-vault-pass \
+#     -e '{"netbox_extra_vms":[{"name":"vm2","ip":"10.x.y.z/24"}]}'
+
+- name: "TP3 / Étape 2 — Déclaration du service Netbox, sync DNS SRV et découverte Prometheus"
+  hosts: cible
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+    - ../../group_vars/vault.yml
+  roles:
+    - role: netbox_service_dns
+    - role: netbox_dns_sync
+    - role: prometheus

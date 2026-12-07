@@ -1,0 +1,5 @@
+---
+- name: Reload bind9 zones
+  ansible.builtin.command: rndc reload
+  become: true
+  changed_when: true

@@ -1,0 +1,97 @@
+---
+# =============================================================================
+# TP2 — Étape 1 : Déploiement du serveur FreeIPA en conteneur Podman rootless
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp2/20-freeipa.yml --ask-vault-pass
+
+- name: "TP2 / Étape 1 — Serveur FreeIPA (LDAP + Kerberos + CA + Web UI)"
+  hosts: cible
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+    - ../../group_vars/vault.yml
+
+  tasks:
+    - name: Vérifier que les mots de passe FreeIPA (admin et Directory Manager) sont dans Vault
+      ansible.builtin.assert:
+        that:
+          - vault_ipa_admin_password is defined and (vault_ipa_admin_password | length) >= 8
+          - vault_ipa_dm_password is defined and (vault_ipa_dm_password | length) >= 8
+        fail_msg: >-
+          Les variables vault_ipa_admin_password et vault_ipa_dm_password (>= 8 caractères)
+          doivent être définies dans group_vars/vault.yml (voir group_vars/vault.yml.example).
+        quiet: true
+
+    - name: Volume des données FreeIPA (/data — LDAP, CA, Kerberos, configuration)
+      containers.podman.podman_volume:
+        name: freeipa-data
+        state: present
+
+    # Au premier démarrage, l'image exécute ipa-server-install ; aux démarrages
+    # suivants elle détecte /data déjà configuré et lance directement les services.
+    - name: Conteneur FreeIPA (rootless, système de fichiers racine en lecture seule)
+      containers.podman.podman_container:
+        name: freeipa
+        image: "{{ ipa_image }}"
+        hostname: "{{ ipa_fqdn }}"
+        read_only: true
+        restart_policy: always
+        sysctl:
+          net.ipv6.conf.all.disable_ipv6: "0"
+        volumes:
+          - "freeipa-data:/data:Z"
+        ports:
+          - "80:80"
+          - "443:443"
+          - "389:389"
+          - "636:636"
+          - "88:88"
+          - "88:88/udp"
+          - "464:464"
+          - "464:464/udp"
+        command:
+          - ipa-server-install
+          - --unattended
+          - --realm={{ ipa_realm }}
+          - --domain={{ domaine }}
+          - --ds-password={{ ipa_dm_password }}
+          - --admin-password={{ ipa_admin_password }}
+          - --no-ntp
+          - --no-host-dns
+        state: started
+      no_log: true
+
+    # L'interface web répond avant la fin de l'installation ; on attend donc que
+    # l'unité systemd « ipa » (activée en toute fin d'ipa-server-install) soit active.
+    - name: Attendre la fin de l'installation FreeIPA (4 à 5 min la première fois)
+      ansible.builtin.command: podman exec freeipa systemctl is-active ipa
+      register: ipa_actif
+      until: ipa_actif.stdout == "active"
+      retries: 90
+      delay: 10
+      changed_when: false
+      failed_when: false
+
+    - name: Confirmer que le service systemd ipa est bien actif dans le conteneur
+      ansible.builtin.assert:
+        that:
+          - ipa_actif.stdout == "active"
+        fail_msg: >-
+          L'unité systemd 'ipa' n'est pas devenue active dans le délai imparti (15 min).
+          Inspectez les logs avec : podman logs freeipa
+
+    - name: Vérifier que l'interface web FreeIPA répond sur https://{{ ipa_fqdn }}/ipa/ui/
+      ansible.builtin.uri:
+        url: "https://{{ ipa_fqdn }}/ipa/ui/"
+        validate_certs: false
+        status_code: 200
+      register: ipa_ui_check
+      retries: 12
+      delay: 5
+      until: ipa_ui_check.status == 200
+      changed_when: false
+
+    - name: Afficher l'URL d'accès à FreeIPA
+      ansible.builtin.debug:
+        msg: "FreeIPA est opérationnel sur https://{{ ipa_fqdn }}/ipa/ui/ (royaume {{ ipa_realm }})"

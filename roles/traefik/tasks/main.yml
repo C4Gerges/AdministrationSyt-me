@@ -1,0 +1,121 @@
+---
+# =============================================================================
+# Rôle traefik — Étape 3 : Passerelle HTTP (reverse proxy) & service de test
+# =============================================================================
+
+- name: S'assurer que le socket API Podman rootless est actif
+  ansible.builtin.systemd:
+    name: podman.socket
+    scope: user
+    state: started
+    enabled: true
+  become: false
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts['user_uid'] }}"
+    DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ ansible_facts['user_uid'] }}/bus"
+
+- name: S'assurer que le réseau Podman partagé ({{ podman_network_name }}) existe
+  containers.podman.podman_network:
+    name: "{{ podman_network_name }}"
+    state: present
+  become: false
+
+- name: Vérifier si le conteneur Tempo existe déjà (activation automatique du tracing OTLP)
+  ansible.builtin.command: podman container exists tempo
+  register: traefik_tempo_exists
+  changed_when: false
+  failed_when: false
+  become: false
+  when: traefik_tracing_enabled == 'auto'
+
+- name: Construire la liste des arguments CLI de Traefik (base + métriques TP3 + traces TP3)
+  ansible.builtin.set_fact:
+    traefik_enable_otlp_effective: >-
+      {{
+        (traefik_tempo_exists.rc == 0)
+        if (traefik_tracing_enabled == 'auto')
+        else (traefik_tracing_enabled | bool)
+      }}
+    traefik_base_command:
+      - "--api.dashboard=true"
+      - "--api.insecure=true"
+      - "--entrypoints.web.address=:8080"
+      - "--entrypoints.traefik.address=:8081"
+      - "--providers.docker=true"
+      - "--providers.docker.endpoint=unix:///var/run/docker.sock"
+      - "--providers.docker.exposedbydefault=false"
+      - "--providers.docker.network={{ podman_network_name }}"
+    traefik_metrics_command:
+      - "--metrics.prometheus=true"
+      - "--metrics.prometheus.entryPoint=traefik"
+      - "--metrics.prometheus.addEntryPointsLabels=true"
+      - "--metrics.prometheus.addRoutersLabels=true"
+      - "--metrics.prometheus.addServicesLabels=true"
+    traefik_tracing_command:
+      - "--tracing=true"
+      - "--tracing.serviceName=traefik"
+      - "--tracing.sampleRate={{ traefik_tracing_sample_rate }}"
+      - "--tracing.otlp=true"
+      - "--tracing.otlp.http=true"
+      - "--tracing.otlp.http.endpoint={{ traefik_otlp_endpoint }}"
+
+- name: Déployer le conteneur Traefik v3 en mode rootless
+  containers.podman.podman_container:
+    name: traefik
+    image: "{{ traefik_image }}"
+    state: started
+    restart_policy: always
+    network:
+      - "{{ podman_network_name }}"
+    security_opt:
+      - "label=disable"
+    ports:
+      - "{{ traefik_web_port }}:8080"
+      - "{{ traefik_dashboard_port }}:8081"
+    volumes:
+      - "/run/user/{{ ansible_facts['user_uid'] }}/podman/podman.sock:/var/run/docker.sock:ro"
+    command: >-
+      {{
+        traefik_base_command
+        + (traefik_metrics_command if (traefik_metrics_enabled | bool) else [])
+        + (traefik_tracing_command if (traefik_enable_otlp_effective | bool) else [])
+      }}
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.traefik-dashboard.rule: "Host(`{{ traefik_hostname }}`)"
+      traefik.http.routers.traefik-dashboard.entrypoints: "web"
+      traefik.http.routers.traefik-dashboard.service: "api@internal"
+  become: false
+
+- name: Déployer le conteneur de test whoami derrière Traefik
+  containers.podman.podman_container:
+    name: whoami
+    image: "{{ whoami_image }}"
+    state: started
+    restart_policy: always
+    network:
+      - "{{ podman_network_name }}"
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.whoami.rule: "Host(`{{ whoami_hostname }}`)"
+      traefik.http.routers.whoami.entrypoints: "web"
+      traefik.http.services.whoami.loadbalancer.server.port: "80"
+  become: false
+
+- name: Vérifier que Traefik route correctement les requêtes vers whoami
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}"
+    headers:
+      Host: "{{ whoami_hostname }}"
+    return_content: true
+    status_code: 200
+  register: traefik_whoami_check
+  retries: 10
+  delay: 2
+  until: traefik_whoami_check.status == 200
+  changed_when: false
+  become: false
+
+- name: Afficher la réponse du service de test whoami
+  ansible.builtin.debug:
+    msg: "{{ traefik_whoami_check.content.splitlines() }}"

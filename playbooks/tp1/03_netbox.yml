@@ -1,0 +1,15 @@
+---
+# =============================================================================
+# TP1 — Étape 4 : Inventaire Netbox v4.1 (PostgreSQL + Redis + Netbox)
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp1/03_netbox.yml --ask-vault-pass
+
+- name: "TP1 / Étape 4 — Déploiement de Netbox (Podman rootless) derrière Traefik"
+  hosts: infra
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+    - ../../group_vars/vault.yml
+  roles:
+    - role: netbox

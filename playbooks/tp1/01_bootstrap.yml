@@ -1,0 +1,15 @@
+---
+# =============================================================================
+# TP1 — Étape 2 : Préparation de la VM (mise à jour + Podman rootless)
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp1/01_bootstrap.yml
+# (Ajoutez -K si votre utilisateur nécessite un mot de passe sudo)
+
+- name: "TP1 / Étape 2 — Préparation de la VM et installation de Podman rootless"
+  hosts: infra
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+  roles:
+    - role: bootstrap

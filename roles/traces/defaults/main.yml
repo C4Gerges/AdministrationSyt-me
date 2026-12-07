@@ -1,0 +1,5 @@
+---
+tempo_image: "docker.io/grafana/tempo:3.1.1"
+hotrod_image: "docker.io/jaegertracing/example-hotrod:2.22.0"
+hotrod_hostname: "hotrod.{{ infra_domain }}"
+tempo_otlp_http_endpoint: "http://tempo:4318"

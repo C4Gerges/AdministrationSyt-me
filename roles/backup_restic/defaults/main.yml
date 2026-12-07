@@ -1,0 +1,13 @@
+---
+# Valeurs par défaut du rôle backup_restic (surchargeables dans group_vars/all/vars.yml)
+restic_repo_path: "{{ ansible_facts['user_dir'] }}/restic-repo"
+restic_password_file: "{{ ansible_facts['user_dir'] }}/.config/restic/password"
+restic_keep_daily: 7
+restic_keep_weekly: 4
+restic_keep_monthly: 6
+backup_script_path: "{{ ansible_facts['user_dir'] }}/bin/backup-infra.sh"
+backup_log_file: "{{ ansible_facts['user_dir'] }}/logs/backup-infra.log"
+backup_staging_dir: "{{ ansible_facts['user_dir'] }}/.cache/infra-backup-staging"
+backup_cron_hour: "2"
+backup_cron_minute: "30"
+node_exporter_textfile_dir: "/var/lib/node_exporter/textfile_collector"

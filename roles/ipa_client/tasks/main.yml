@@ -1,0 +1,176 @@
+---
+# =============================================================================
+# Rôle ipa_client — TP2 / Étape 3 : Inscription de la VM dans le domaine FreeIPA
+# Découverte automatique par DNS SRV/TXT (sans --server ni --domain codés en dur)
+# =============================================================================
+
+- name: Vérifier que le mot de passe admin FreeIPA est présent dans Ansible Vault
+  ansible.builtin.assert:
+    that:
+      - vault_ipa_admin_password is defined and (vault_ipa_admin_password | length) >= 8
+    fail_msg: "Variable vault_ipa_admin_password absente ou invalide dans group_vars/vault.yml."
+    quiet: true
+
+- name: Vérifier que le FQDN de la VM est correctement configuré (exigé par Kerberos)
+  ansible.builtin.command: hostname -f
+  register: ipa_client_fqdn_check
+  changed_when: false
+
+- name: Vérifier que la découverte DNS SRV (_ldap._tcp.{{ infra_domain }}) fonctionne
+  ansible.builtin.command: "dig +short SRV _ldap._tcp.{{ infra_domain }}"
+  register: ipa_client_srv_check
+  changed_when: false
+
+- name: Confirmer les prérequis FQDN et DNS SRV avant inscription
+  ansible.builtin.assert:
+    that:
+      - "'.' in ipa_client_fqdn_check.stdout"
+      - "(ipa_fqdn ~ '.') in ipa_client_srv_check.stdout"
+    fail_msg: >-
+      Prérequis manquants pour l'inscription automatique :
+      hostname -f = '{{ ipa_client_fqdn_check.stdout }}',
+      SRV _ldap._tcp.{{ infra_domain }} = '{{ ipa_client_srv_check.stdout }}'.
+      Jouez d'abord 00-prepa.yml et 10-dns-ipa.yml.
+
+- name: Installer le client FreeIPA, SSSD, libsss-sudo et sssd-tools (mode non interactif)
+  ansible.builtin.apt:
+    name:
+      - freeipa-client
+      - sssd-tools
+      - libsss-sudo
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  become: true
+
+- name: Inscrire la VM dans le domaine FreeIPA via découverte DNS SRV (idempotent)
+  ansible.builtin.command:
+    argv:
+      - ipa-client-install
+      - --unattended
+      - --mkhomedir
+      - --principal=admin
+      - --password={{ ipa_admin_password }}
+      - --no-ntp
+    creates: /etc/ipa/default.conf
+  become: true
+  no_log: true
+  notify:
+    - Restart sssd
+    - Reload ssh
+
+# --- Garantir mkhomedir sur Debian / Ubuntu (pam-auth-update) ---
+- name: Vérifier si pam_mkhomedir.so est actif dans /etc/pam.d/common-session
+  ansible.builtin.command: grep -q 'pam_mkhomedir.so' /etc/pam.d/common-session
+  register: ipa_client_mkhomedir_check
+  changed_when: false
+  failed_when: false
+  become: true
+
+- name: Activer le profil PAM mkhomedir (création automatique de /home/<user>)
+  ansible.builtin.command: pam-auth-update --enable mkhomedir
+  when: ipa_client_mkhomedir_check.rc != 0
+  become: true
+  changed_when: true
+
+# --- Garantir l'intégration SSSD <-> sudo (requis pour l'étape 4) ---
+- name: S'assurer que /etc/nsswitch.conf délègue sudoers à files puis sss
+  ansible.builtin.lineinfile:
+    path: /etc/nsswitch.conf
+    regexp: '^sudoers:'
+    line: "sudoers:        files sss"
+    state: present
+  become: true
+  notify: Restart sssd
+
+- name: Lire /etc/sssd/sssd.conf pour vérifier l'activation du répondeur sudo
+  ansible.builtin.slurp:
+    src: /etc/sssd/sssd.conf
+  register: ipa_client_sssd_conf
+  become: true
+
+- name: S'assurer que le répondeur sudo est activé dans [sssd] de /etc/sssd/sssd.conf
+  ansible.builtin.lineinfile:
+    path: /etc/sssd/sssd.conf
+    regexp: '^\s*services\s*='
+    line: "services = nss, pam, ssh, sudo"
+    insertafter: '^\[sssd\]'
+    state: present
+  when: "'sudo' not in ((ipa_client_sssd_conf.content | b64decode | regex_search('(?m)^\\s*services\\s*=.*$')) | default('', true))"
+  become: true
+  notify: Restart sssd
+
+- name: S'assurer que la section [sudo] existe dans /etc/sssd/sssd.conf
+  ansible.builtin.lineinfile:
+    path: /etc/sssd/sssd.conf
+    regexp: '^\[sudo\]'
+    line: "[sudo]"
+    insertafter: EOF
+    state: present
+  become: true
+  notify: Restart sssd
+
+# --- Garantir l'intégration sshd <-> SSSD pour les clés SSH stockées dans LDAP ---
+- name: Vérifier si sshd utilise déjà sss_ssh_authorizedkeys
+  ansible.builtin.shell: "sshd -T | grep -qi 'authorizedkeyscommand /usr/bin/sss_ssh_authorizedkeys'"
+  register: ipa_client_sshd_akc
+  changed_when: false
+  failed_when: false
+  become: true
+
+- name: Configurer AuthorizedKeysCommand vers SSSD si absent de la configuration sshd
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/90-ipa-sssd.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Récupération des clés publiques SSH depuis FreeIPA via SSSD
+      AuthorizedKeysCommand /usr/bin/sss_ssh_authorizedkeys
+      AuthorizedKeysCommandUser nobody
+      PubkeyAuthentication yes
+      UsePAM yes
+  when: ipa_client_sshd_akc.rc != 0
+  become: true
+  notify: Reload ssh
+
+- name: Valider la configuration complète d'OpenSSH (sshd -t)
+  ansible.builtin.command: sshd -t
+  become: true
+  changed_when: false
+
+- name: S'assurer que le service sssd est démarré et activé au démarrage
+  ansible.builtin.systemd:
+    name: sssd
+    state: started
+    enabled: true
+  become: true
+
+- name: Appliquer immédiatement les redémarrages sssd / ssh en attente
+  ansible.builtin.meta: flush_handlers
+
+# --- Vérifications NSS / SSSD ---
+- name: Vérifier la résolution d'identité NSS/SSSD pour alice (id alice)
+  ansible.builtin.command: id alice
+  register: ipa_client_id_alice
+  retries: 6
+  delay: 3
+  until: ipa_client_id_alice.rc == 0
+  changed_when: false
+
+- name: Vérifier la résolution NSS/SSSD pour bob (getent passwd bob)
+  ansible.builtin.command: getent passwd bob
+  register: ipa_client_getent_bob
+  retries: 6
+  delay: 3
+  until: ipa_client_getent_bob.rc == 0
+  changed_when: false
+
+- name: Afficher la confirmation de résolution des comptes FreeIPA sur la VM
+  ansible.builtin.debug:
+    msg:
+      - "VM inscrite dans le domaine : {{ ipa_client_fqdn_check.stdout }}"
+      - "id alice         -> {{ ipa_client_id_alice.stdout }}"
+      - "getent passwd bob -> {{ ipa_client_getent_bob.stdout }}"

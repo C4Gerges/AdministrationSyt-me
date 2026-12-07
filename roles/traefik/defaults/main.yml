@@ -1,0 +1,17 @@
+---
+podman_network_name: "infra_net"
+infra_domain: "tp.lan"
+
+traefik_image: "docker.io/library/traefik:v3.1"
+whoami_image: "docker.io/traefik/whoami"
+
+traefik_web_port: 8080
+traefik_dashboard_port: 8081
+traefik_hostname: "traefik.{{ infra_domain }}"
+whoami_hostname: "whoami.{{ infra_domain }}"
+
+# TP3 — Métriques Prometheus et traces OpenTelemetry (OTLP HTTP vers Tempo)
+traefik_metrics_enabled: true
+traefik_tracing_enabled: "auto"
+traefik_otlp_endpoint: "http://tempo:4318/v1/traces"
+traefik_tracing_sample_rate: "1.0"

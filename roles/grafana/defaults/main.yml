@@ -1,0 +1,9 @@
+---
+grafana_image: "docker.io/grafana/grafana:13.2.4"
+grafana_hostname: "grafana.{{ infra_domain }}"
+grafana_admin_user: "admin"
+grafana_prometheus_uid: "prometheus"
+grafana_tempo_uid: "tempo"
+grafana_node_exporter_dashboard_id: 1860
+grafana_node_exporter_dashboard_rev: 37
+grafana_enable_tempo: "auto"

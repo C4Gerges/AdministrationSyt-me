@@ -1,0 +1,16 @@
+---
+# =============================================================================
+# TP2 — Étape 3 : Inscription de la VM dans le domaine FreeIPA (SSSD + DNS SRV)
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp2/40-client.yml --ask-vault-pass
+# (Ajoutez -K si votre utilisateur nécessite un mot de passe sudo)
+
+- name: "TP2 / Étape 3 — Inscription de la VM dans le domaine FreeIPA (SSSD, NSS, PAM, SSH)"
+  hosts: cible
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+    - ../../group_vars/vault.yml
+  roles:
+    - role: ipa_client

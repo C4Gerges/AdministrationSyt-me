@@ -1,0 +1,15 @@
+---
+# =============================================================================
+# TP3 — Étape 5 : Grafana provisionné (Vault, Prometheus, Node Exporter Full, Infrastructure)
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp3/50-grafana.yml --ask-vault-pass
+
+- name: "TP3 / Étape 5 — Déploiement et provisioning déclaratif de Grafana"
+  hosts: cible
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+    - ../../group_vars/vault.yml
+  roles:
+    - role: grafana

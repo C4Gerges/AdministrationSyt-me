@@ -1,0 +1,21 @@
+---
+# =============================================================================
+# TP1 — Playbook maître (déploiement complet & test d'idempotence)
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp1/site.yml --ask-vault-pass
+# (Ajoutez -K si votre utilisateur nécessite un mot de passe sudo)
+
+- name: Importer l'étape 2 — Bootstrap VM & Podman rootless
+  ansible.builtin.import_playbook: 01_bootstrap.yml
+
+- name: Importer l'étape 3 — Passerelle HTTP Traefik & whoami
+  ansible.builtin.import_playbook: 02_traefik.yml
+
+- name: Importer l'étape 4 — Inventaire Netbox (PostgreSQL + Redis + Netbox)
+  ansible.builtin.import_playbook: 03_netbox.yml
+
+- name: Importer l'étape 5 — Serveur DNS BIND9
+  ansible.builtin.import_playbook: 04_bind9.yml
+
+- name: Importer l'étape 6 — Synchronisation Netbox -> BIND9
+  ansible.builtin.import_playbook: 05_sync_netbox_dns.yml

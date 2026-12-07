@@ -1,0 +1,98 @@
+---
+# =============================================================================
+# Rôle node_exporter — TP3 / Étape 0 : Métriques système de l'hôte (natif)
+# =============================================================================
+
+- name: Installer prometheus-node-exporter SANS les paquets recommandés (pas de smartmontools/ipmitool)
+  ansible.builtin.apt:
+    name: prometheus-node-exporter
+    state: present
+    install_recommends: false
+    update_cache: true
+    cache_valid_time: 3600
+  become: true
+
+- name: Créer le répertoire parent /var/lib/node_exporter
+  ansible.builtin.file:
+    path: "{{ node_exporter_textfile_dir | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+
+- name: Créer le répertoire du collecteur textfile (accessible en écriture par {{ ansible_facts['user_id'] }})
+  ansible.builtin.file:
+    path: "{{ node_exporter_textfile_dir }}"
+    state: directory
+    owner: "{{ ansible_facts['user_id'] }}"
+    group: "{{ ansible_facts['user_id'] }}"
+    mode: "0755"
+  become: true
+
+- name: Détecter les options CLI supportées par la version installée de prometheus-node-exporter
+  ansible.builtin.command: prometheus-node-exporter --help
+  register: node_exporter_help
+  changed_when: false
+  failed_when: false
+  become: true
+
+- name: Sélectionner le drapeau systemd compatible (unit-include >= 1.4 ou unit-whitelist <= 1.3)
+  ansible.builtin.set_fact:
+    node_exporter_systemd_flag: >-
+      {{
+        '--collector.systemd.unit-include'
+        if ('collector.systemd.unit-include' in (node_exporter_help.stdout ~ node_exporter_help.stderr))
+        else (
+          '--collector.systemd.unit-whitelist'
+          if ('collector.systemd.unit-whitelist' in (node_exporter_help.stdout ~ node_exporter_help.stderr))
+          else ''
+        )
+      }}
+
+- name: Configurer /etc/default/prometheus-node-exporter (textfile + collecteur systemd ciblé)
+  ansible.builtin.template:
+    src: prometheus-node-exporter.default.j2
+    dest: /etc/default/prometheus-node-exporter
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  notify: Restart prometheus-node-exporter
+
+- name: Activer et démarrer le service systemd prometheus-node-exporter
+  ansible.builtin.systemd:
+    name: prometheus-node-exporter
+    state: started
+    enabled: true
+  become: true
+
+- name: Appliquer immédiatement le redémarrage de prometheus-node-exporter si reconfiguré
+  ansible.builtin.meta: flush_handlers
+
+- name: Vérifier que node_exporter expose ses métriques sur 127.0.0.1:{{ node_exporter_port }}/metrics
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ node_exporter_port }}/metrics"
+    return_content: true
+    status_code: 200
+  register: node_exporter_check
+  retries: 10
+  delay: 2
+  until: node_exporter_check.status == 200
+  changed_when: false
+  become: false
+
+- name: Vérifier la présence des métriques disque et textfile dans /metrics
+  ansible.builtin.assert:
+    that:
+      - "'node_filesystem_avail_bytes' in node_exporter_check.content"
+      - "'node_textfile_scrape_error' in node_exporter_check.content"
+    fail_msg: "Les métriques attendues (node_filesystem_avail_bytes, node_textfile_scrape_error) sont absentes de /metrics."
+    quiet: true
+
+- name: Afficher le résumé du déploiement de node_exporter
+  ansible.builtin.debug:
+    msg:
+      - "node_exporter opérationnel sur :{{ node_exporter_port }}/metrics"
+      - "Répertoire textfile : {{ node_exporter_textfile_dir }} (propriétaire : {{ ansible_facts['user_id'] }})"
+      - "Collecteur systemd  : {{ (node_exporter_systemd_units | join(', ')) if (node_exporter_systemd_flag | length > 0) else 'non activé' }}"

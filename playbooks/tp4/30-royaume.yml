@@ -1,0 +1,337 @@
+---
+# =============================================================================
+# TP4 — Étape 2 : Compte de service LDAP FreeIPA + Royaume « tp » fédéré
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp4/30-royaume.yml --ask-vault-pass
+#
+# Play 1 (hosts: ipa) :
+#   Crée le compte de service LDAP (system account) uid=keycloak dans FreeIPA
+#   sans droits d'écriture, sans expiration de mot de passe ni coupure d'inactivité.
+#
+# Play 2 (hosts: cible) :
+#   Configure de façon déclarative et idempotente (community.general 10.7.9) :
+#   - le royaume Keycloak « tp » (pas d'inscription libre, brute force actif)
+#   - la fédération LDAP en lecture seule vers ldap://ipa.tp.lan (profil rhds)
+#   - la correction du mapper « first name » (givenName au lieu de cn)
+#   - le mapper de groupes « freeipa-groups » (group-ldap-mapper)
+#   - la synchronisation initiale des groupes et utilisateurs (uniquement si besoin)
+#   - la portée (client scope) OIDC « groups » exposant le nom court des groupes
+
+- name: "TP4 / Étape 2a — Création du compte de service LDAP dans FreeIPA"
+  hosts: ipa
+  gather_facts: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+    - ../../group_vars/all/tp4.yml
+    - ../../group_vars/vault.yml
+
+  tasks:
+    - name: Vérifier que les secrets LDAP FreeIPA sont définis dans Ansible Vault
+      ansible.builtin.assert:
+        that:
+          - vault_ipa_dm_password is defined and (vault_ipa_dm_password | length) >= 8
+          - vault_ipa_keycloak_password is defined and (vault_ipa_keycloak_password | length) >= 8
+        fail_msg: >-
+          Les variables vault_ipa_dm_password et vault_ipa_keycloak_password (>= 8 caractères)
+          doivent être définies dans group_vars/vault.yml.
+        quiet: true
+
+    - name: Créer le compte de service LDAP (system account) uid=keycloak dans FreeIPA
+      community.general.ldap_entry:
+        dn: "{{ ipa_keycloak_bind_dn }}"
+        server_uri: "ldap://localhost"
+        bind_dn: "cn=Directory Manager"
+        bind_pw: "{{ ipa_dm_password }}"
+        objectClass:
+          - top
+          - account
+          - simpleSecurityObject
+        attributes:
+          uid: keycloak
+          userPassword: "{{ ipa_keycloak_password }}"
+          # Évite l'expiration du mot de passe et la coupure des connexions inactives
+          passwordExpirationTime: "20380119031407Z"
+          nsIdleTimeout: "0"
+        state: present
+      no_log: true
+
+    - name: Vérifier que uid=keycloak peut se lier en lecture seule et lire alice dans FreeIPA
+      community.general.ldap_search:
+        dn: "cn=users,cn=accounts,{{ ipa_base_dn }}"
+        scope: "onelevel"
+        server_uri: "ldap://localhost"
+        bind_dn: "{{ ipa_keycloak_bind_dn }}"
+        bind_pw: "{{ ipa_keycloak_password }}"
+        filter: "(uid=alice)"
+        attrs:
+          - uid
+          - givenName
+          - sn
+          - mail
+      register: ldap_sysaccount_check
+      no_log: true
+
+    - name: Confirmer la lecture de l'annuaire par le compte de service LDAP
+      ansible.builtin.assert:
+        that:
+          - (ldap_sysaccount_check.results | length) == 1
+        fail_msg: >-
+          Le compte {{ ipa_keycloak_bind_dn }} n'a pas pu lire uid=alice dans FreeIPA.
+          Vérifiez que les utilisateurs du TP2 existent et que vault_ipa_keycloak_password correspond.
+        quiet: true
+
+- name: "TP4 / Étape 2b — Royaume Keycloak « tp », fédération FreeIPA et portée « groups »"
+  hosts: cible
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+    - ../../group_vars/all/tp4.yml
+    - ../../group_vars/vault.yml
+  module_defaults:
+    group/community.general.keycloak:
+      auth_keycloak_url: "{{ keycloak_url }}"
+      auth_realm: master
+      auth_username: "{{ keycloak_admin }}"
+      auth_password: "{{ keycloak_admin_password }}"
+
+  tasks:
+    - name: Vérifier que les secrets Keycloak et LDAP sont présents dans Vault
+      ansible.builtin.assert:
+        that:
+          - vault_keycloak_admin_password is defined and (vault_keycloak_admin_password | length) >= 8
+          - vault_ipa_keycloak_password is defined and (vault_ipa_keycloak_password | length) >= 8
+        fail_msg: >-
+          Les variables vault_keycloak_admin_password et vault_ipa_keycloak_password
+          doivent être définies dans group_vars/vault.yml.
+        quiet: true
+
+    - name: Créer et configurer le royaume Keycloak « {{ keycloak_realm }} »
+      community.general.keycloak_realm:
+        id: "{{ keycloak_realm }}"
+        realm: "{{ keycloak_realm }}"
+        display_name: "Portail TP Infrastructure"
+        enabled: true
+        # HTTP en clair derrière Traefik sur le réseau de TP (en prod HTTPS : external/all)
+        ssl_required: "none"
+        # Les comptes et mots de passe sont gérés exclusivement dans FreeIPA
+        registration_allowed: false
+        reset_password_allowed: false
+        remember_me: false
+        edit_username_allowed: false
+        verify_email: false
+        login_with_email_allowed: true
+        # Protection contre les attaques par force brute
+        brute_force_protected: true
+        permanent_lockout: false
+        failure_factor: 5
+        wait_increment_seconds: 60
+        max_failure_wait_seconds: 900
+        minimum_quick_login_wait_seconds: 60
+        quick_login_check_milli_seconds: 1000
+        max_delta_time_seconds: 43200
+        state: present
+
+    - name: Configurer la fédération LDAP FreeIPA en lecture seule + mappers prénom et groupes
+      community.general.keycloak_user_federation:
+        realm: "{{ keycloak_realm }}"
+        name: "{{ keycloak_ldap_federation_name }}"
+        provider_id: "ldap"
+        provider_type: "org.keycloak.storage.UserStorageProvider"
+        # Conserve les mappers par défaut (username, email, last name, dates)
+        # tout en corrigeant « first name » et en ajoutant « freeipa-groups »
+        remove_unspecified_mappers: false
+        state: present
+        config:
+          enabled: "true"
+          priority: "0"
+          vendor: "rhds"
+          connectionUrl: "ldap://{{ ipa_fqdn }}"
+          authType: "simple"
+          bindDn: "{{ ipa_keycloak_bind_dn }}"
+          bindCredential: "{{ ipa_keycloak_password }}"
+          editMode: "READ_ONLY"
+          usersDn: "cn=users,cn=accounts,{{ ipa_base_dn }}"
+          usernameLDAPAttribute: "uid"
+          rdnLDAPAttribute: "uid"
+          uuidLDAPAttribute: "ipaUniqueID"
+          userObjectClasses: "inetOrgPerson, organizationalPerson"
+          searchScope: "1"
+          importEnabled: "true"
+          syncRegistrations: "false"
+          trustEmail: "true"
+          connectionPooling: "true"
+          pagination: "true"
+          batchSizeForSync: "1000"
+          fullSyncPeriod: "-1"
+          changedSyncPeriod: "-1"
+          cachePolicy: "DEFAULT"
+        mappers:
+          # Correction du profil rhds par défaut : FreeIPA stocke le nom complet
+          # dans « cn » et le prénom réel dans « givenName ».
+          - name: "first name"
+            providerId: "user-attribute-ldap-mapper"
+            providerType: "org.keycloak.storage.ldap.mappers.LDAPStorageMapper"
+            config:
+              user.model.attribute: "firstName"
+              ldap.attribute: "givenName"
+              read.only: "true"
+              always.read.value.from.ldap: "true"
+              is.mandatory.in.ldap: "true"
+              attribute.force.default: "true"
+          # Importation des groupes FreeIPA (groupOfNames / attribut member)
+          - name: "freeipa-groups"
+            providerId: "group-ldap-mapper"
+            providerType: "org.keycloak.storage.ldap.mappers.LDAPStorageMapper"
+            config:
+              groups.dn: "cn=groups,cn=accounts,{{ ipa_base_dn }}"
+              group.name.ldap.attribute: "cn"
+              group.object.classes: "groupOfNames"
+              preserve.group.inheritance: "true"
+              ignore.missing.groups: "false"
+              membership.ldap.attribute: "member"
+              membership.attribute.type: "DN"
+              membership.user.ldap.attribute: "uid"
+              mode: "READ_ONLY"
+              user.roles.retrieve.strategy: "LOAD_GROUPS_BY_MEMBER_ATTRIBUTE"
+              drop.non.existing.groups.during.sync: "true"
+      register: kc_ldap_fed
+      no_log: true
+
+    # --- Synchronisation initiale idempotente des groupes et utilisateurs ---
+    # Dans Keycloak, ni les groupes ni les utilisateurs n'apparaissent dans la console
+    # avant une synchronisation (ou une 1re connexion). On ne déclenche la synchro
+    # que si la fédération vient d'être modifiée ou si alice/admins-infra manquent.
+    - name: Obtenir un jeton d'administration Keycloak (API REST)
+      ansible.builtin.uri:
+        url: "{{ keycloak_url }}/realms/master/protocol/openid-connect/token"
+        method: POST
+        body_format: form-urlencoded
+        body:
+          grant_type: password
+          client_id: admin-cli
+          username: "{{ keycloak_admin }}"
+          password: "{{ keycloak_admin_password }}"
+        status_code: 200
+      register: kc_admin_token
+      changed_when: false
+      no_log: true
+
+    - name: Vérifier si l'utilisateur alice est déjà synchronisé dans le royaume {{ keycloak_realm }}
+      ansible.builtin.uri:
+        url: "{{ keycloak_url }}/admin/realms/{{ keycloak_realm }}/users?username=alice&exact=true"
+        headers:
+          Authorization: "Bearer {{ kc_admin_token.json.access_token }}"
+        status_code: 200
+      register: kc_alice_check
+      changed_when: false
+
+    - name: Vérifier si le groupe admins-infra est déjà synchronisé dans le royaume {{ keycloak_realm }}
+      ansible.builtin.uri:
+        url: "{{ keycloak_url }}/admin/realms/{{ keycloak_realm }}/groups?search=admins-infra&exact=true"
+        headers:
+          Authorization: "Bearer {{ kc_admin_token.json.access_token }}"
+        status_code: 200
+      register: kc_group_check
+      changed_when: false
+
+    - name: Déterminer si une synchronisation LDAP (ou réimportation emailVerified) est nécessaire
+      ansible.builtin.set_fact:
+        kc_needs_reimport_verified: >-
+          {{
+            ((kc_alice_check.json | length) > 0)
+            and (not (kc_alice_check.json[0].emailVerified | default(false)))
+          }}
+        kc_needs_ldap_sync: >-
+          {{
+            kc_ldap_fed.changed
+            or ((kc_alice_check.json | length) == 0)
+            or ((kc_group_check.json | length) == 0)
+            or (((kc_alice_check.json | length) > 0) and (not (kc_alice_check.json[0].emailVerified | default(false))))
+          }}
+
+    - name: Synchroniser les groupes puis les utilisateurs FreeIPA vers Keycloak
+      when: kc_needs_ldap_sync | bool
+      block:
+        - name: Récupérer l'identifiant du fournisseur LDAP {{ keycloak_ldap_federation_name }}
+          ansible.builtin.uri:
+            url: "{{ keycloak_url }}/admin/realms/{{ keycloak_realm }}/components?name={{ keycloak_ldap_federation_name }}&type=org.keycloak.storage.UserStorageProvider"
+            headers:
+              Authorization: "Bearer {{ kc_admin_token.json.access_token }}"
+            status_code: 200
+          register: kc_fed_components
+          changed_when: false
+
+        - name: Récupérer l'identifiant du mapper de groupes freeipa-groups
+          ansible.builtin.uri:
+            url: "{{ keycloak_url }}/admin/realms/{{ keycloak_realm }}/components?parent={{ kc_fed_components.json[0].id }}&type=org.keycloak.storage.ldap.mappers.LDAPStorageMapper"
+            headers:
+              Authorization: "Bearer {{ kc_admin_token.json.access_token }}"
+            status_code: 200
+          register: kc_fed_mappers
+          changed_when: false
+
+        - name: Extraire les identifiants de la fédération et du mapper de groupes
+          ansible.builtin.set_fact:
+            kc_fed_id: "{{ kc_fed_components.json[0].id }}"
+            kc_group_mapper_id: "{{ (kc_fed_mappers.json | selectattr('name', 'eq', 'freeipa-groups') | first).id }}"
+
+        - name: Purger les utilisateurs importés avant trustEmail pour réimporter avec emailVerified=true
+          ansible.builtin.uri:
+            url: "{{ keycloak_url }}/admin/realms/{{ keycloak_realm }}/user-storage/{{ kc_fed_id }}/remove-imported-users"
+            method: POST
+            headers:
+              Authorization: "Bearer {{ kc_admin_token.json.access_token }}"
+            status_code: [200, 204]
+          when: kc_needs_reimport_verified | bool
+          changed_when: true
+
+        - name: Synchroniser les groupes FreeIPA vers Keycloak (fedToKeycloak)
+          ansible.builtin.uri:
+            url: "{{ keycloak_url }}/admin/realms/{{ keycloak_realm }}/user-storage/{{ kc_fed_id }}/mappers/{{ kc_group_mapper_id }}/sync?direction=fedToKeycloak"
+            method: POST
+            headers:
+              Authorization: "Bearer {{ kc_admin_token.json.access_token }}"
+            status_code: 200
+          register: kc_groups_sync
+          changed_when: true
+
+        - name: Synchroniser les utilisateurs FreeIPA vers Keycloak (triggerFullSync)
+          ansible.builtin.uri:
+            url: "{{ keycloak_url }}/admin/realms/{{ keycloak_realm }}/user-storage/{{ kc_fed_id }}/sync?action=triggerFullSync"
+            method: POST
+            headers:
+              Authorization: "Bearer {{ kc_admin_token.json.access_token }}"
+            status_code: 200
+          register: kc_users_sync
+          changed_when: true
+
+    - name: Créer la portée (client scope) OIDC « groups » (nom court des groupes)
+      community.general.keycloak_clientscope:
+        realm: "{{ keycloak_realm }}"
+        name: "groups"
+        description: "Expose le nom court des groupes FreeIPA dans le claim OIDC groups"
+        protocol: "openid-connect"
+        attributes:
+          include.in.token.scope: "true"
+          display.on.consent.screen: "false"
+        protocol_mappers:
+          - name: "groups"
+            protocol: "openid-connect"
+            protocolMapper: "oidc-group-membership-mapper"
+            config:
+              claim.name: "groups"
+              # Nom court (ex. « devs » et non « /devs ») pour correspondre à oauth2-proxy
+              full.path: "false"
+              id.token.claim: "true"
+              access.token.claim: "true"
+              userinfo.token.claim: "true"
+        state: present
+
+    - name: Afficher le résumé de la configuration du royaume {{ keycloak_realm }}
+      ansible.builtin.debug:
+        msg:
+          - "Royaume OIDC     : {{ keycloak_url }}/realms/{{ keycloak_realm }}"
+          - "Découverte OIDC  : {{ keycloak_url }}/realms/{{ keycloak_realm }}/.well-known/openid-configuration"
+          - "Console de compte: {{ keycloak_url }}/realms/{{ keycloak_realm }}/account/"
+          - "Fédération LDAP  : ldap://{{ ipa_fqdn }} (READ_ONLY, bind {{ ipa_keycloak_bind_dn }})"

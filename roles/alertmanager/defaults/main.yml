@@ -1,0 +1,11 @@
+---
+alertmanager_image: "docker.io/prom/alertmanager:v0.34.1"
+mailpit_image: "docker.io/axllent/mailpit:v1.31.6"
+alertmanager_hostname: "alertmanager.{{ infra_domain }}"
+mailpit_hostname: "mail.{{ infra_domain }}"
+alertmanager_smtp_smarthost: "mailpit:1025"
+alertmanager_smtp_from: "alertmanager@{{ infra_domain }}"
+alertmanager_email_to: "ops@{{ infra_domain }}"
+alertmanager_group_wait: "15s"
+alertmanager_group_interval: "1m"
+alertmanager_repeat_interval: "4h"

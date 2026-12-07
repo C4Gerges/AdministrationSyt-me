@@ -1,0 +1,19 @@
+---
+# =============================================================================
+# TP4 — Playbook maître (déploiement complet & test d'idempotence du TP4)
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp4/site.yml --ask-vault-pass
+#
+# Rejoué deux fois de suite, le second passage doit afficher changed=0 et failed=0.
+
+- name: Importer l'étape 0 — Site statique construit en image (nginx-unprivileged, lecture seule)
+  ansible.builtin.import_playbook: 10-site.yml
+
+- name: Importer l'étape 1 — Keycloak (mode production) et sa base PostgreSQL
+  ansible.builtin.import_playbook: 20-keycloak.yml
+
+- name: Importer l'étape 2 — Compte de service LDAP FreeIPA et royaume Keycloak « tp »
+  ansible.builtin.import_playbook: 30-royaume.yml
+
+- name: Importer l'étape 3 — Client OIDC « portail », oauth2-proxy et middleware forwardAuth
+  ansible.builtin.import_playbook: 40-oauth2-proxy.yml

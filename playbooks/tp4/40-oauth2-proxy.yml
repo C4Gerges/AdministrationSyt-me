@@ -1,0 +1,177 @@
+---
+# =============================================================================
+# TP4 — Étape 3 : Client OIDC « portail », oauth2-proxy et protection du site
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp4/40-oauth2-proxy.yml --ask-vault-pass
+#
+# 1. Déclare le client OIDC confidentiel « portail » dans le royaume « tp »
+#    (Authorization Code + PKCE S256 uniquement, portée « groups » par défaut,
+#    mapper d'audience « aud » = portail).
+# 2. Déploie oauth2-proxy en mode forwardAuth (static://202) dans infra_net,
+#    autorisant uniquement les groupes admins-infra et devs.
+# 3. Ré-applique le rôle « site » qui détecte oauth2-proxy et active le
+#    middleware Traefik auth-portail@docker sur site.tp.lan.
+
+- name: "TP4 / Étape 3 — Client OIDC, oauth2-proxy et middleware forwardAuth"
+  hosts: cible
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+    - ../../group_vars/all/tp4.yml
+    - ../../group_vars/vault.yml
+  module_defaults:
+    group/community.general.keycloak:
+      auth_keycloak_url: "{{ keycloak_url }}"
+      auth_realm: master
+      auth_username: "{{ keycloak_admin }}"
+      auth_password: "{{ keycloak_admin_password }}"
+
+  tasks:
+    - name: Vérifier que les secrets OIDC et cookie sont valides dans Ansible Vault
+      ansible.builtin.assert:
+        that:
+          - vault_keycloak_admin_password is defined and (vault_keycloak_admin_password | length) >= 8
+          - vault_portail_client_secret is defined and (vault_portail_client_secret | length) >= 16
+          - vault_oauth2_proxy_cookie_secret is defined and (vault_oauth2_proxy_cookie_secret | length) == 32
+        fail_msg: >-
+          Vérifiez group_vars/vault.yml : vault_keycloak_admin_password (>= 8 car.),
+          vault_portail_client_secret (>= 16 car.), et vault_oauth2_proxy_cookie_secret
+          (EXACTEMENT 32 caractères, généré par : openssl rand -hex 16).
+        quiet: true
+
+    - name: Créer le client OIDC confidentiel « {{ portail_client_id }} » dans le royaume {{ keycloak_realm }}
+      community.general.keycloak_client:
+        realm: "{{ keycloak_realm }}"
+        client_id: "{{ portail_client_id }}"
+        name: "Portail interne"
+        description: "Client OIDC utilisé par oauth2-proxy pour protéger {{ site_fqdn }}"
+        enabled: true
+        protocol: "openid-connect"
+        # Client confidentiel authentifié par client_secret (stocké dans Vault)
+        public_client: false
+        client_authenticator_type: "client-secret"
+        secret: "{{ portail_client_secret }}"
+        # Uniquement le flux Authorization Code (avec PKCE S256 exigé ci-dessous)
+        standard_flow_enabled: true
+        implicit_flow_enabled: false
+        direct_access_grants_enabled: false
+        service_accounts_enabled: false
+        # Seule URL de redirection autorisée : le callback d'oauth2-proxy
+        root_url: "{{ site_url }}"
+        base_url: "/"
+        redirect_uris:
+          - "{{ site_url }}/oauth2/callback"
+        web_origins:
+          - "{{ site_url }}"
+        # Portées par défaut (Keycloak 26 inclut « basic » pour sub/auth_time + notre « groups »)
+        default_client_scopes:
+          - "web-origins"
+          - "acr"
+          - "profile"
+          - "roles"
+          - "basic"
+          - "email"
+          - "groups"
+        attributes:
+          # Impose PKCE SHA-256 côté fournisseur d'identité
+          pkce.code.challenge.method: "S256"
+          # Autorise le retour sur le site après déconnexion OIDC (RP-Initiated Logout)
+          post.logout.redirect.uris: "{{ site_url }}/*"
+        protocol_mappers:
+          # Inscrit « portail » dans le claim aud des jetons d'accès
+          - name: "portail-audience"
+            protocol: "openid-connect"
+            protocolMapper: "oidc-audience-mapper"
+            config:
+              included.client.audience: "{{ portail_client_id }}"
+              id.token.claim: "false"
+              access.token.claim: "true"
+        state: present
+      no_log: true
+
+    - name: Conteneur oauth2-proxy (mode forwardAuth pour Traefik)
+      containers.podman.podman_container:
+        name: oauth2-proxy
+        image: "{{ images_appli.oauth2_proxy }}"
+        network: "{{ podman_network_name }}"
+        # bind9 : keycloak.tp.lan doit désigner la même URL que pour le navigateur (issuer)
+        dns: ["{{ vm_ip }}"]
+        state: started
+        restart_policy: always
+        env:
+          OAUTH2_PROXY_PROVIDER: keycloak-oidc
+          OAUTH2_PROXY_PROVIDER_DISPLAY_NAME: Keycloak
+          OAUTH2_PROXY_OIDC_ISSUER_URL: "{{ keycloak_url }}/realms/{{ keycloak_realm }}"
+          OAUTH2_PROXY_CLIENT_ID: "{{ portail_client_id }}"
+          OAUTH2_PROXY_CLIENT_SECRET: "{{ portail_client_secret }}"
+          OAUTH2_PROXY_CODE_CHALLENGE_METHOD: S256
+          OAUTH2_PROXY_REDIRECT_URL: "{{ site_url }}/oauth2/callback"
+          OAUTH2_PROXY_HTTP_ADDRESS: 0.0.0.0:4180
+          OAUTH2_PROXY_METRICS_ADDRESS: 0.0.0.0:44180
+          # Mode forwardAuth : pas d'application derrière, oauth2-proxy répond seulement
+          # « oui » (202) ou « non » ; les en-têtes X-Forwarded-* de Traefik font foi
+          OAUTH2_PROXY_UPSTREAMS: static://202
+          OAUTH2_PROXY_REVERSE_PROXY: "true"
+          OAUTH2_PROXY_SET_XAUTHREQUEST: "true"
+          OAUTH2_PROXY_SKIP_PROVIDER_BUTTON: "true"
+          # Autorisation : tout utilisateur authentifié de ces groupes, quelle que soit son adresse
+          OAUTH2_PROXY_EMAIL_DOMAINS: "*"
+          OAUTH2_PROXY_ALLOWED_GROUPS: "{{ portail_groupes_autorises | join(',') }}"
+          OAUTH2_PROXY_COOKIE_NAME: _portail
+          OAUTH2_PROXY_COOKIE_SECRET: "{{ oauth2_proxy_cookie_secret }}"
+          # Site servi en HTTP : un cookie « Secure » ne serait jamais renvoyé par le navigateur
+          OAUTH2_PROXY_COOKIE_SECURE: "false"
+          OAUTH2_PROXY_COOKIE_EXPIRE: 8h
+          # Déconnexion et retour post-login : domaines autorisés pour les redirections
+          OAUTH2_PROXY_WHITELIST_DOMAINS: "{{ site_fqdn }}:{{ traefik_web_port }},{{ keycloak_fqdn }}:{{ traefik_web_port }}"
+        labels:
+          traefik.enable: "true"
+          # Les URL /oauth2/* du site (callback, sign_out…) sont servies par oauth2-proxy
+          traefik.http.routers.oauth2-proxy.rule: "Host(`{{ site_fqdn }}`) && PathPrefix(`/oauth2/`)"
+          traefik.http.routers.oauth2-proxy.entrypoints: web
+          traefik.http.services.oauth2-proxy.loadbalancer.server.port: "4180"
+          # Le middleware est déclaré ici, et utilisé par le routeur du site
+          traefik.http.middlewares.auth-portail.forwardauth.address: "http://oauth2-proxy:4180/"
+          traefik.http.middlewares.auth-portail.forwardauth.authResponseHeaders: >-
+            X-Auth-Request-User,X-Auth-Request-Preferred-Username,X-Auth-Request-Email,X-Auth-Request-Groups
+      no_log: true
+
+    - name: Attendre qu'oauth2-proxy réponde derrière Traefik (/oauth2/auth -> 401)
+      ansible.builtin.uri:
+        url: "{{ site_url }}/oauth2/auth"
+        status_code: 401
+      register: oauth2_proxy_check
+      until: oauth2_proxy_check.status == 401
+      retries: 20
+      delay: 2
+      changed_when: false
+
+    - name: Activer le middleware forwardAuth (auth-portail@docker) sur le conteneur site
+      ansible.builtin.include_role:
+        name: site
+
+    - name: Vérifier qu'une requête anonyme sur {{ site_url }}/ redirige bien vers Keycloak
+      ansible.builtin.uri:
+        url: "{{ site_url }}/"
+        follow_redirects: none
+        status_code: 302
+      register: site_redirect_check
+      changed_when: false
+
+    - name: Confirmer la cible de redirection OIDC vers le royaume {{ keycloak_realm }}
+      ansible.builtin.assert:
+        that:
+          - site_redirect_check.location is defined
+          - site_redirect_check.location.startswith(keycloak_url ~ '/realms/' ~ keycloak_realm ~ '/protocol/openid-connect/auth')
+        fail_msg: >-
+          La redirection attendue vers {{ keycloak_url }}/realms/{{ keycloak_realm }}/protocol/openid-connect/auth
+          n'a pas été observée (Location reçu : {{ site_redirect_check.location | default('aucun') }}).
+        quiet: true
+
+    - name: Afficher le résumé de la protection OIDC
+      ansible.builtin.debug:
+        msg:
+          - "Portail protégé    : {{ site_url }}/"
+          - "Groupes autorisés  : {{ portail_groupes_autorises | join(', ') }}"
+          - "Redirection anonyme: 302 -> {{ site_redirect_check.location | truncate(90) }}"

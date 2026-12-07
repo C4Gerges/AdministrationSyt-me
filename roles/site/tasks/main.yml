@@ -1,0 +1,115 @@
+---
+# =============================================================================
+# Rôle site — Étape 0 (et ré-invoqué à l'étape 3 pour activer forwardAuth)
+# =============================================================================
+# Construit l'image du site statique (nginx-unprivileged + SSI) avec une
+# étiquette déterministe calculée sur l'empreinte SHA-256 des sources (jamais
+# latest), puis déploie le conteneur en lecture seule sur infra_net.
+
+- name: Créer le répertoire des sources du site sur l'hôte ({{ appli_dir }}/site)
+  ansible.builtin.file:
+    path: "{{ appli_dir }}/site"
+    state: directory
+    mode: "0755"
+
+- name: Copier les sources versionnées du site (Containerfile, default.conf, index.html)
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../../site/{{ item }}"
+    dest: "{{ appli_dir }}/site/{{ item }}"
+    mode: "0644"
+  loop:
+    - Containerfile
+    - default.conf
+    - index.html
+
+- name: Calculer l'empreinte SHA-256 de chaque fichier source du site
+  ansible.builtin.stat:
+    path: "{{ appli_dir }}/site/{{ item }}"
+    checksum_algorithm: sha256
+  loop:
+    - Containerfile
+    - default.conf
+    - index.html
+  register: site_sources_stat
+
+- name: Calculer l'étiquette traçable de l'image à partir des sources (jamais latest)
+  ansible.builtin.set_fact:
+    site_image_tag: >-
+      sha-{{ ((site_sources_stat.results | map(attribute='stat.checksum') | join(':')) | hash('sha256'))[:12] }}
+
+- name: Construire l'image du site ({{ site_image_name }}:{{ site_image_tag }})
+  containers.podman.podman_image:
+    name: "{{ site_image_name }}"
+    tag: "{{ site_image_tag }}"
+    path: "{{ appli_dir }}/site"
+    state: present
+    force: false
+    build:
+      format: oci
+      extra_args: "--build-arg SITE_VERSION={{ site_image_tag }}"
+
+- name: Vérifier si le conteneur oauth2-proxy existe déjà (activation auto du middleware forwardAuth)
+  ansible.builtin.command: podman container exists oauth2-proxy
+  register: site_oauth2_proxy_exists
+  changed_when: false
+  failed_when: false
+  when: site_auth_enabled == 'auto'
+
+- name: Déterminer si le middleware Traefik auth-portail@docker doit être activé
+  ansible.builtin.set_fact:
+    site_auth_effective: >-
+      {{
+        (site_oauth2_proxy_exists.rc == 0)
+        if (site_auth_enabled == 'auto')
+        else (site_auth_enabled | bool)
+      }}
+
+- name: Préparer les labels Traefik du conteneur site
+  ansible.builtin.set_fact:
+    site_traefik_labels: >-
+      {{
+        {
+          'traefik.enable': 'true',
+          'traefik.http.routers.site.rule': 'Host(`' ~ site_fqdn ~ '`)',
+          'traefik.http.routers.site.entrypoints': 'web',
+          'traefik.http.services.site.loadbalancer.server.port': '8080'
+        }
+        | combine(
+            {'traefik.http.routers.site.middlewares': 'auth-portail@docker'}
+            if (site_auth_effective | bool)
+            else {}
+          )
+      }}
+
+- name: S'assurer que le réseau Podman partagé ({{ podman_network_name }}) existe
+  containers.podman.podman_network:
+    name: "{{ podman_network_name }}"
+    state: present
+
+- name: Déployer le conteneur site (nginx-unprivileged, lecture seule, réseau {{ podman_network_name }})
+  containers.podman.podman_container:
+    name: site
+    image: "{{ site_image_name }}:{{ site_image_tag }}"
+    network: "{{ podman_network_name }}"
+    read_only: true
+    state: started
+    restart_policy: always
+    labels: "{{ site_traefik_labels }}"
+
+- name: Attendre que Traefik route {{ site_url }} ({{ '302 vers Keycloak' if site_auth_effective else '200 OK sans auth' }})
+  ansible.builtin.uri:
+    url: "{{ site_url }}/"
+    follow_redirects: none
+    status_code: "{{ [302] if (site_auth_effective | bool) else [200] }}"
+  register: site_http_check
+  until: site_http_check.status == (302 if (site_auth_effective | bool) else 200)
+  retries: 15
+  delay: 2
+  changed_when: false
+
+- name: Afficher l'état du déploiement du site
+  ansible.builtin.debug:
+    msg:
+      - "Image déployée  : {{ site_image_name }}:{{ site_image_tag }}"
+      - "URL publique    : {{ site_url }}/"
+      - "Protection OIDC : {{ 'ACTIVE (middleware auth-portail@docker)' if (site_auth_effective | bool) else 'INACTIVE (étape 0 — avant oauth2-proxy)' }}"

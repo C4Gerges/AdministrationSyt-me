@@ -1,0 +1,23 @@
+# Fichiers système et éditeurs
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Ansible
+*.retry
+.ansible/
+collections/
+
+# Secrets & mots de passe Vault (ne JAMAIS committer de secret en clair)
+group_vars/vault.yml
+.vault_pass
+vault_pass*
+*.env
+!*.env.j2
+!*.example
+
+# Python
+__pycache__/
+*.pyc
+.venv/

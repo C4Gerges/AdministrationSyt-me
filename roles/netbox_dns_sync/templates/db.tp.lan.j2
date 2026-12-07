@@ -1,0 +1,49 @@
+$TTL 300
+@   IN  SOA ns.{{ infra_domain }}. admin.{{ infra_domain }}. (
+            {{ zone_serial | default(ansible_facts['date_time']['epoch']) }} ; Serial
+            3600       ; Refresh (1 heure)
+            1800       ; Retry (30 minutes)
+            604800     ; Expire (1 semaine)
+            300 )      ; Negative Cache TTL (5 minutes)
+
+; --- Serveur de noms (NS) faisant autorité sur la zone {{ infra_domain }} ---
+@                   IN  NS      ns.{{ infra_domain }}.
+ns                  IN  A       {{ vm_ip }}
+
+; --- Enregistrement générique (Wildcard) pour Traefik & tunnel SSH SOCKS ---
+*                   IN  A       {{ vm_ip }}
+
+; --- Enregistrements A des machines déclarées ---
+{% if dns_records is defined and dns_records | length > 0 %}
+{% for record in dns_records | sort(attribute='ip') | sort(attribute='hostname') %}
+{{ "%-19s" | format(record.hostname) }} IN  A       {{ record.ip }}
+{% endfor %}
+{% else %}
+{{ "%-19s" | format(vm_hostname | lower) }} IN  A       {{ vm_ip }}
+{% endif %}
+{% if dns_srv_records is defined and dns_srv_records | length > 0 %}
+
+; --- Enregistrements SRV des services Netbox (TP3 — découverte Prometheus DNS SD) ---
+{% for srv in dns_srv_records | sort(attribute='target') | sort(attribute='port') | sort(attribute='name') %}
+{{ "%-27s" | format(srv.name) }} IN  SRV     {{ srv.priority | default(0) }} {{ srv.weight | default(0) }} {{ srv.port }} {{ srv.target }}
+{% endfor %}
+{% endif %}
+{% if dns_cname_records is defined and dns_cname_records | length > 0 %}
+
+; --- Enregistrements CNAME additionnels ---
+{% for cname in dns_cname_records %}
+{{ "%-19s" | format(cname.name) }} IN  CNAME   {{ cname.target }}
+{% endfor %}
+{% endif %}
+{% if dns_extra_records is defined and dns_extra_records | length > 0 %}
+
+; --- Enregistrements DNS additionnels (ex. SRV / TXT) ---
+{% for extra in dns_extra_records %}
+{{ extra }}
+{% endfor %}
+{% endif %}
+{% if bind_ipa_zone_file is defined %}
+
+; --- Point d'extension TP2 (FreeIPA : A, SRV, TXT — préservé lors de la sync Netbox) ---
+$INCLUDE {{ bind_ipa_zone_file }}
+{% endif %}

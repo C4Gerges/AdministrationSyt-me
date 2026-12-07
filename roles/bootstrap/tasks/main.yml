@@ -1,0 +1,103 @@
+---
+# =============================================================================
+# Rôle bootstrap — Étape 2 : Préparation de la VM et Podman rootless
+# =============================================================================
+
+- name: Vérifier la connectivité Ansible locale (module ping)
+  ansible.builtin.ping:
+
+- name: Mettre à jour le cache APT et appliquer les mises à jour système
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+    upgrade: safe
+  become: true
+  when: bootstrap_apt_upgrade | bool
+
+- name: Installer Podman et les dépendances système du mode rootless
+  ansible.builtin.apt:
+    name: "{{ bootstrap_packages }}"
+    state: present
+  become: true
+
+- name: Vérifier si l'utilisateur courant dispose d'une plage subuid
+  ansible.builtin.command: "grep -q '^{{ ansible_facts['user_id'] }}:' /etc/subuid"
+  register: bootstrap_subuid_check
+  changed_when: false
+  failed_when: false
+
+- name: Attribuer une plage subuid si absente (Podman rootless)
+  ansible.builtin.command: "usermod --add-subuids 100000-165535 {{ ansible_facts['user_id'] }}"
+  become: true
+  when: bootstrap_subuid_check.rc != 0
+  changed_when: true
+
+- name: Vérifier si l'utilisateur courant dispose d'une plage subgid
+  ansible.builtin.command: "grep -q '^{{ ansible_facts['user_id'] }}:' /etc/subgid"
+  register: bootstrap_subgid_check
+  changed_when: false
+  failed_when: false
+
+- name: Attribuer une plage subgid si absente (Podman rootless)
+  ansible.builtin.command: "usermod --add-subgids 100000-165535 {{ ansible_facts['user_id'] }}"
+  become: true
+  when: bootstrap_subgid_check.rc != 0
+  changed_when: true
+
+- name: Activer le lingering systemd (persistance des services rootless hors session SSH)
+  ansible.builtin.command: "loginctl enable-linger {{ ansible_facts['user_id'] }}"
+  args:
+    creates: "/var/lib/systemd/linger/{{ ansible_facts['user_id'] }}"
+  become: true
+
+- name: Activer et démarrer le socket API Podman rootless (systemd --user)
+  ansible.builtin.systemd:
+    name: podman.socket
+    scope: user
+    state: started
+    enabled: true
+  become: false
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts['user_uid'] }}"
+    DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ ansible_facts['user_uid'] }}/bus"
+
+- name: Activer podman-restart.service pour redémarrer les conteneurs au boot de la VM
+  ansible.builtin.systemd:
+    name: podman-restart.service
+    scope: user
+    enabled: true
+  become: false
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts['user_uid'] }}"
+    DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ ansible_facts['user_uid'] }}/bus"
+  failed_when: false
+
+- name: Créer le réseau Podman rootless partagé ({{ podman_network_name }})
+  containers.podman.podman_network:
+    name: "{{ podman_network_name }}"
+    state: present
+  become: false
+
+- name: Vérifier la version de Podman installée
+  ansible.builtin.command: podman --version
+  register: bootstrap_podman_version
+  changed_when: false
+  become: false
+
+- name: Vérifier si un redémarrage système est requis (ex. nouveau noyau installé)
+  ansible.builtin.stat:
+    path: /var/run/reboot-required
+  register: bootstrap_reboot_required
+
+- name: Afficher le résumé du bootstrap
+  ansible.builtin.debug:
+    msg:
+      - "Utilisateur rootless : {{ ansible_facts['user_id'] }} (UID {{ ansible_facts['user_uid'] }})"
+      - "Podman installé : {{ bootstrap_podman_version.stdout }}"
+      - "Réseau Podman prêt : {{ podman_network_name }}"
+      - >-
+        {{
+          'ATTENTION : Un redémarrage de la VM est recommandé (nouveau noyau détecté dans /var/run/reboot-required). Exécutez `sudo reboot` avant de poursuivre.'
+          if bootstrap_reboot_required.stat.exists
+          else 'Aucun redémarrage système requis.'
+        }}

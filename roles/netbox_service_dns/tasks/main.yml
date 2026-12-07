@@ -1,0 +1,79 @@
+---
+# =============================================================================
+# Rôle netbox_service_dns — TP3 / Étape 2 : Service node-exporter dans Netbox
+# =============================================================================
+# Déclare de manière idempotente le service TCP 9100 (node-exporter) sur la VM
+# locale dans Netbox, ainsi que d'éventuelles VM voisines (netbox_extra_vms).
+
+- name: Vérifier que le token API Netbox est disponible depuis Ansible Vault
+  ansible.builtin.assert:
+    that:
+      - vault_netbox_api_token is defined and (vault_netbox_api_token | length) >= 40
+    fail_msg: "Variable vault_netbox_api_token absente ou invalide dans group_vars/vault.yml."
+    quiet: true
+
+- name: Récupérer l'identifiant de la VM '{{ vm_hostname }}' dans Netbox
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/virtualization/virtual-machines/?name={{ vm_hostname }}"
+    method: GET
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Accept: "application/json"
+    status_code: 200
+  register: nb_local_vm_query
+  changed_when: false
+
+- name: Vérifier que la VM '{{ vm_hostname }}' existe bien dans Netbox (prérequis TP1)
+  ansible.builtin.assert:
+    that:
+      - nb_local_vm_query.json.count > 0
+    fail_msg: >-
+      La VM '{{ vm_hostname }}' est introuvable dans Netbox.
+      Exécutez d'abord playbooks/tp1/03_netbox.yml (seed Netbox).
+    quiet: true
+
+- name: Enregistrer l'identifiant de la VM locale dans Netbox
+  ansible.builtin.set_fact:
+    nb_local_vm_id: "{{ nb_local_vm_query.json.results[0].id | int }}"
+
+- name: Vérifier si le service '{{ netbox_node_exporter_service_name }}' existe déjà sur '{{ vm_hostname }}'
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/ipam/services/?virtual_machine_id={{ nb_local_vm_id | int }}&name={{ netbox_node_exporter_service_name }}"
+    method: GET
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Accept: "application/json"
+    status_code: 200
+  register: nb_local_svc_check
+  changed_when: false
+
+- name: Déclarer le service '{{ netbox_node_exporter_service_name }}' ({{ netbox_node_exporter_protocol | upper }} {{ netbox_node_exporter_port }}) sur '{{ vm_hostname }}' dans Netbox
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/ipam/services/"
+    method: POST
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Content-Type: "application/json"
+    body_format: json
+    body:
+      virtual_machine: "{{ nb_local_vm_id | int }}"
+      name: "{{ netbox_node_exporter_service_name }}"
+      protocol: "{{ netbox_node_exporter_protocol }}"
+      ports:
+        - "{{ netbox_node_exporter_port | int }}"
+      description: "Prometheus node_exporter — découvert automatiquement par DNS SRV"
+    status_code: 201
+  when: nb_local_svc_check.json.count == 0
+  changed_when: true
+
+# --- Support optionnel : déclarer la VM d'un voisin comme du code via netbox_extra_vms ---
+- name: Déclarer les VM voisines optionnelles et leur service node-exporter dans Netbox
+  ansible.builtin.include_tasks: extra_vm.yml
+  loop: "{{ netbox_extra_vms | default([]) }}"
+  loop_control:
+    loop_var: extra_vm
+    label: "{{ extra_vm.name }} ({{ extra_vm.ip }})"
+  when: (netbox_extra_vms | default([])) | length > 0

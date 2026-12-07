@@ -1,0 +1,7 @@
+---
+- name: Reload bind9 for IPA zone
+  ansible.builtin.systemd:
+    name: named
+    state: restarted
+    enabled: true
+  become: true

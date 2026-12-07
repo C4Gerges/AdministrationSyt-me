@@ -1,0 +1,243 @@
+---
+# =============================================================================
+# Variables globales de l'infrastructure (non sensibles) — TP1 & TP2
+# =============================================================================
+# Tous les secrets (mots de passe, SECRET_KEY, token API Netbox, mots de passe
+# FreeIPA et dépôt restic) sont stockés EXCLUSIVEMENT dans group_vars/vault.yml
+# (chiffré via Ansible Vault).
+
+# --- Domaine & identité de la VM ---
+infra_domain: "tp.lan"
+domaine: "{{ infra_domain }}"
+
+# Détection automatique de l'IP principale et du hostname de la VM.
+# Surchargeable si besoin à l'exécution : -e vm_ip=192.168.x.y -e vm_hostname=vm1
+vm_ip: "{{ ansible_facts['default_ipv4']['address'] | default(ansible_facts['all_ipv4_addresses'] | first | default('127.0.0.1')) }}"
+vm_hostname: "{{ ansible_facts['hostname'] }}"
+vm_fqdn: "{{ (vm_hostname | lower) }}.{{ infra_domain }}"
+vm_cidr_prefix: "{{ ansible_facts['default_ipv4']['prefix'] | default('24') }}"
+
+# Relais DNS externes (forwarders) utilisés par bind9 pour Internet
+dns_forwarders:
+  - "1.1.1.1"
+  - "8.8.8.8"
+
+# --- Réseau Podman rootless partagé ---
+podman_network_name: "infra_net"
+
+# --- Images de conteneurs (TP1) ---
+traefik_image: "docker.io/library/traefik:v3.1"
+whoami_image: "docker.io/traefik/whoami"
+postgres_image: "docker.io/library/postgres:15-alpine"
+redis_image: "docker.io/library/redis:7-alpine"
+netbox_image: "docker.io/netboxcommunity/netbox:v4.1"
+
+# --- TP1 / Étape 3 : Traefik ---
+traefik_web_port: 8080
+traefik_dashboard_port: 8081
+traefik_hostname: "traefik.{{ infra_domain }}"
+whoami_hostname: "whoami.{{ infra_domain }}"
+
+# --- TP1 / Étape 4 : Netbox ---
+netbox_hostname: "netbox.{{ infra_domain }}"
+netbox_stack_dir: "{{ ansible_facts['user_dir'] }}/netbox-stack"
+netbox_db_name: "netbox"
+netbox_db_user: "netbox"
+netbox_superuser_name: "admin"
+netbox_superuser_email: "admin@{{ infra_domain }}"
+
+# Initialisation idempotente des premiers objets Netbox (Site, Cluster, VM, Interface, IP)
+netbox_auto_seed: true
+netbox_site_name: "TP-Infra"
+netbox_site_slug: "tp-infra"
+netbox_cluster_type_name: "VM-Local"
+netbox_cluster_type_slug: "vm-local"
+netbox_cluster_name: "Cluster-TP"
+
+# --- TP1 / Étapes 5 & 6 : BIND9 & Synchronisation DNS ---
+bind_zones_dir: "/etc/bind/zones"
+bind_zone_file: "{{ bind_zones_dir }}/db.{{ infra_domain }}"
+bind_ipa_zone_file: "{{ bind_zones_dir }}/db.{{ infra_domain }}.ipa"
+bind_force_reset_zone: false
+
+# Enregistrements CNAME optionnels (ex: [{name: "www", target: "whoami.tp.lan."}])
+dns_cname_records: []
+
+# Enregistrements DNS additionnels optionnels
+dns_extra_records: []
+
+# =============================================================================
+# TP2 — Annuaire FreeIPA, Identités, Contrôle d'accès & Sauvegarde Restic
+# =============================================================================
+
+# --- TP2 / Étapes 0 & 1 : Serveur FreeIPA & DNS ---
+ipa_image: "quay.io/freeipa/freeipa-server:almalinux-9"
+ipa_hostname: "ipa"
+ipa_fqdn: "{{ ipa_hostname }}.{{ infra_domain }}"
+ipa_realm: "{{ infra_domain | upper }}"
+
+# Enregistrements SRV publiés via $INCLUDE dans BIND9 (découverte Kerberos & LDAP)
+ipa_dns_srv_records:
+  - name: "_kerberos._udp"
+    priority: 0
+    weight: 100
+    port: 88
+    target: "{{ ipa_fqdn }}."
+  - name: "_kerberos._tcp"
+    priority: 0
+    weight: 100
+    port: 88
+    target: "{{ ipa_fqdn }}."
+  - name: "_kerberos-master._udp"
+    priority: 0
+    weight: 100
+    port: 88
+    target: "{{ ipa_fqdn }}."
+  - name: "_kerberos-master._tcp"
+    priority: 0
+    weight: 100
+    port: 88
+    target: "{{ ipa_fqdn }}."
+  - name: "_kpasswd._udp"
+    priority: 0
+    weight: 100
+    port: 464
+    target: "{{ ipa_fqdn }}."
+  - name: "_kpasswd._tcp"
+    priority: 0
+    weight: 100
+    port: 464
+    target: "{{ ipa_fqdn }}."
+  - name: "_ldap._tcp"
+    priority: 0
+    weight: 100
+    port: 389
+    target: "{{ ipa_fqdn }}."
+
+# Enregistrement TXT du royaume Kerberos
+ipa_dns_txt_records:
+  - name: "_kerberos"
+    value: "{{ ipa_realm }}"
+
+# Mappages vers les secrets chiffrés dans group_vars/vault.yml
+ipa_admin_password: "{{ vault_ipa_admin_password }}"
+ipa_dm_password: "{{ vault_ipa_dm_password }}"
+ipa_users_password: "{{ vault_ipa_users_password }}"
+
+# --- TP2 / Étape 2 : Groupes et utilisateurs gérés comme du code ---
+ipa_groups:
+  - name: admins-infra
+    description: "Administrateurs infrastructure — acces SSH et elevation sudo"
+  - name: devs
+    description: "Developpeurs — acces SSH uniquement, sans sudo"
+  - name: stagiaires
+    description: "Stagiaires — aucun acces SSH sur la VM"
+
+ipa_users:
+  - name: alice
+    first: Alice
+    last: Martin
+    group: admins-infra
+  - name: bob
+    first: Bob
+    last: Durand
+    group: devs
+  - name: charlie
+    first: Charlie
+    last: Petit
+    group: stagiaires
+
+# --- TP2 / Étape 4 : Contrôle d'accès HBAC & sudo ---
+ipa_hbac_ssh_groups:
+  - admins-infra
+  - devs
+
+ipa_hbac_sudo_groups:
+  - admins-infra
+
+ipa_sudo_groups:
+  - admins-infra
+
+# --- TP2 / Étape 6 : Sauvegarde automatisée avec Restic ---
+restic_repo_path: "{{ ansible_facts['user_dir'] }}/restic-repo"
+restic_password_file: "{{ ansible_facts['user_dir'] }}/.config/restic/password"
+restic_password: "{{ vault_restic_password }}"
+restic_keep_daily: 7
+restic_keep_weekly: 4
+restic_keep_monthly: 6
+backup_script_path: "{{ ansible_facts['user_dir'] }}/bin/backup-infra.sh"
+backup_log_file: "{{ ansible_facts['user_dir'] }}/logs/backup-infra.log"
+backup_staging_dir: "{{ ansible_facts['user_dir'] }}/.cache/infra-backup-staging"
+backup_cron_hour: "2"
+backup_cron_minute: "30"
+
+# =============================================================================
+# TP3 — Supervision (Métriques, Découverte DNS, Alertes, Grafana & Traces)
+# =============================================================================
+
+# --- Images de conteneurs (TP3 — versions figées du sujet) ---
+prometheus_image: "docker.io/prom/prometheus:v3.15.1"
+alertmanager_image: "docker.io/prom/alertmanager:v0.34.1"
+mailpit_image: "docker.io/axllent/mailpit:v1.31.6"
+grafana_image: "docker.io/grafana/grafana:13.2.4"
+tempo_image: "docker.io/grafana/tempo:3.1.1"
+hotrod_image: "docker.io/jaegertracing/example-hotrod:2.22.0"
+
+# --- Répertoire racine des configurations montées sur l'hôte ---
+monitoring_base_dir: "{{ ansible_facts['user_dir'] }}/monitoring"
+
+# --- Noms d'hôtes publiés par Traefik (.tp.lan) ---
+prometheus_hostname: "prometheus.{{ infra_domain }}"
+alertmanager_hostname: "alertmanager.{{ infra_domain }}"
+mailpit_hostname: "mail.{{ infra_domain }}"
+grafana_hostname: "grafana.{{ infra_domain }}"
+hotrod_hostname: "hotrod.{{ infra_domain }}"
+
+# --- TP3 / Étape 0 : node_exporter (natif sur la VM) ---
+node_exporter_port: 9100
+node_exporter_textfile_dir: "/var/lib/node_exporter/textfile_collector"
+node_exporter_systemd_units:
+  - "named"
+  - "ssh"
+  - "sssd"
+  - "cron"
+
+# --- TP3 / Étape 1 & 6 : Traefik (métriques Prometheus + traces OTLP HTTP) ---
+traefik_metrics_enabled: true
+# 'auto' active l'export OTLP HTTP vers Tempo dès que le conteneur 'tempo' existe
+traefik_tracing_enabled: "auto"
+traefik_otlp_endpoint: "http://tempo:4318/v1/traces"
+traefik_tracing_sample_rate: "1.0"
+
+# --- TP3 / Étape 1 : Prometheus ---
+prometheus_retention_time: "15d"
+prometheus_retention_size: "512MB"
+prometheus_scrape_interval: "15s"
+prometheus_evaluation_interval: "1m"
+
+# --- TP3 / Étape 2 : Service Netbox -> DNS SRV ---
+netbox_node_exporter_service_name: "node-exporter"
+netbox_node_exporter_protocol: "tcp"
+netbox_node_exporter_port: 9100
+# Liste optionnelle de VM voisines à déclarer comme du code dans Netbox
+# Exemple : -e '{"netbox_extra_vms":[{"name":"vm2","ip":"10.0.0.12/24"}]}'
+netbox_extra_vms: []
+
+# --- TP3 / Étape 4 : Alertmanager & Mailpit ---
+alertmanager_smtp_smarthost: "mailpit:1025"
+alertmanager_smtp_from: "alertmanager@{{ infra_domain }}"
+alertmanager_email_to: "ops@{{ infra_domain }}"
+alertmanager_group_wait: "15s"
+alertmanager_group_interval: "1m"
+alertmanager_repeat_interval: "4h"
+
+# --- TP3 / Étape 5 : Grafana (provisioning & dashboards) ---
+grafana_admin_user: "admin"
+grafana_admin_password: "{{ vault_grafana_admin_password }}"
+grafana_prometheus_uid: "prometheus"
+grafana_tempo_uid: "tempo"
+grafana_node_exporter_dashboard_id: 1860
+grafana_node_exporter_dashboard_rev: 37
+
+# --- TP3 / Étape 6 : Tempo & HotROD ---
+tempo_otlp_http_endpoint: "http://tempo:4318"

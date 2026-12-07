@@ -1,0 +1,160 @@
+---
+# Déclaration idempotente d'une VM voisine (VM + interface eth0 + IP IPAM + service node-exporter)
+# Utilisation :
+#   ansible-playbook playbooks/tp3/20-decouverte-dns.yml --ask-vault-pass \
+#     -e '{"netbox_extra_vms":[{"name":"vm2","ip":"10.0.0.12/24"}]}'
+
+- name: "[Voisin {{ extra_vm.name }}] Récupérer le cluster '{{ netbox_cluster_name }}' dans Netbox"
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/virtualization/clusters/?name={{ netbox_cluster_name }}"
+    method: GET
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Accept: "application/json"
+    status_code: 200
+  register: nb_extra_cluster_query
+  changed_when: false
+
+- name: "[Voisin {{ extra_vm.name }}] Vérifier si la VM existe dans Netbox"
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/virtualization/virtual-machines/?name={{ extra_vm.name }}"
+    method: GET
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Accept: "application/json"
+    status_code: 200
+  register: nb_extra_vm_check
+  changed_when: false
+
+- name: "[Voisin {{ extra_vm.name }}] Créer la VM dans Netbox"
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/virtualization/virtual-machines/"
+    method: POST
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Content-Type: "application/json"
+    body_format: json
+    body:
+      name: "{{ extra_vm.name }}"
+      cluster: "{{ nb_extra_cluster_query.json.results[0].id | int }}"
+      status: "active"
+      comments: "VM voisine déclarée pour la démonstration de découverte DNS SRV (TP3)"
+    status_code: 201
+  register: nb_extra_vm_created
+  when: nb_extra_vm_check.json.count == 0
+  changed_when: true
+
+- name: "[Voisin {{ extra_vm.name }}] Enregistrer l'identifiant de la VM"
+  ansible.builtin.set_fact:
+    nb_extra_vm_id: >-
+      {{
+        nb_extra_vm_check.json.results[0].id
+        if nb_extra_vm_check.json.count > 0
+        else nb_extra_vm_created.json.id
+      }}
+
+- name: "[Voisin {{ extra_vm.name }}] Vérifier si l'interface eth0 existe"
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/virtualization/interfaces/?virtual_machine_id={{ nb_extra_vm_id | int }}&name=eth0"
+    method: GET
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Accept: "application/json"
+    status_code: 200
+  register: nb_extra_iface_check
+  changed_when: false
+
+- name: "[Voisin {{ extra_vm.name }}] Créer l'interface eth0"
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/virtualization/interfaces/"
+    method: POST
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Content-Type: "application/json"
+    body_format: json
+    body:
+      virtual_machine: "{{ nb_extra_vm_id | int }}"
+      name: "eth0"
+      enabled: true
+    status_code: 201
+  register: nb_extra_iface_created
+  when: nb_extra_iface_check.json.count == 0
+  changed_when: true
+
+- name: "[Voisin {{ extra_vm.name }}] Enregistrer l'identifiant de l'interface"
+  ansible.builtin.set_fact:
+    nb_extra_iface_id: >-
+      {{
+        nb_extra_iface_check.json.results[0].id
+        if nb_extra_iface_check.json.count > 0
+        else nb_extra_iface_created.json.id
+      }}
+
+- name: "[Voisin {{ extra_vm.name }}] Vérifier si l'adresse IP {{ extra_vm.ip }} existe"
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/ipam/ip-addresses/?address={{ extra_vm.ip }}"
+    method: GET
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Accept: "application/json"
+    status_code: 200
+  register: nb_extra_ip_check
+  changed_when: false
+
+- name: "[Voisin {{ extra_vm.name }}] Créer l'adresse IP {{ extra_vm.ip }} ({{ extra_vm.name }}.{{ infra_domain }})"
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/ipam/ip-addresses/"
+    method: POST
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Content-Type: "application/json"
+    body_format: json
+    body:
+      address: "{{ extra_vm.ip }}"
+      status: "active"
+      dns_name: "{{ extra_vm.name | lower }}.{{ infra_domain }}"
+      assigned_object_type: "virtualization.vminterface"
+      assigned_object_id: "{{ nb_extra_iface_id | int }}"
+      description: "IP de la VM voisine (TP3)"
+    status_code: 201
+  when: nb_extra_ip_check.json.count == 0
+  changed_when: true
+
+- name: "[Voisin {{ extra_vm.name }}] Vérifier si le service {{ netbox_node_exporter_service_name }} existe"
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/ipam/services/?virtual_machine_id={{ nb_extra_vm_id | int }}&name={{ netbox_node_exporter_service_name }}"
+    method: GET
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Accept: "application/json"
+    status_code: 200
+  register: nb_extra_svc_check
+  changed_when: false
+
+- name: "[Voisin {{ extra_vm.name }}] Déclarer le service {{ netbox_node_exporter_service_name }} (TCP {{ extra_vm.port | default(netbox_node_exporter_port) }})"
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/ipam/services/"
+    method: POST
+    headers:
+      Host: "{{ netbox_hostname }}"
+      Authorization: "Token {{ vault_netbox_api_token }}"
+      Content-Type: "application/json"
+    body_format: json
+    body:
+      virtual_machine: "{{ nb_extra_vm_id | int }}"
+      name: "{{ netbox_node_exporter_service_name }}"
+      protocol: "{{ netbox_node_exporter_protocol }}"
+      ports:
+        - "{{ (extra_vm.port | default(netbox_node_exporter_port)) | int }}"
+      description: "Prometheus node_exporter — VM voisine (TP3)"
+    status_code: 201
+  when: nb_extra_svc_check.json.count == 0
+  changed_when: true

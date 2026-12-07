@@ -1,0 +1,9 @@
+// =============================================================================
+// Déclaration des zones locales BIND9 (/etc/bind/named.conf.local)
+// =============================================================================
+
+zone "{{ infra_domain }}" {
+    type master;
+    file "{{ bind_zone_file }}";
+    allow-update { none; };
+};

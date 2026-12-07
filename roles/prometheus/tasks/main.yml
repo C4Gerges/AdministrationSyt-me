@@ -1,0 +1,236 @@
+---
+# =============================================================================
+# Rôle prometheus — TP3 / Étapes 1, 2, 3, 4 & 6 (déploiement & convergence)
+# =============================================================================
+
+- name: Créer les répertoires de staging et de production Prometheus sur l'hôte
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ monitoring_base_dir }}/prometheus-staging"
+    - "{{ monitoring_base_dir }}/prometheus-staging/regles"
+    - "{{ monitoring_base_dir }}/prometheus-staging/tests"
+    - "{{ monitoring_base_dir }}/prometheus"
+    - "{{ monitoring_base_dir }}/prometheus/regles"
+  become: false
+
+# --- Détection automatique de l'état de la pile (assure la progression + idempotence) ---
+- name: Vérifier si l'enregistrement SRV _{{ netbox_node_exporter_service_name }}._{{ netbox_node_exporter_protocol }}.{{ infra_domain }} existe dans BIND9
+  ansible.builtin.command: >-
+    dig @127.0.0.1 _{{ netbox_node_exporter_service_name }}._{{ netbox_node_exporter_protocol }}.{{ infra_domain }} SRV +short
+  register: prom_srv_check
+  changed_when: false
+  failed_when: false
+  become: false
+
+- name: Vérifier si les règles d'alerte sont déjà déployées en production
+  ansible.builtin.stat:
+    path: "{{ monitoring_base_dir }}/prometheus/regles/alertes.yml"
+  register: prom_rules_live_stat
+  become: false
+
+- name: Vérifier si le conteneur Alertmanager existe
+  ansible.builtin.command: podman container exists alertmanager
+  register: prom_am_exists
+  changed_when: false
+  failed_when: false
+  become: false
+
+- name: Vérifier si le conteneur Tempo existe
+  ansible.builtin.command: podman container exists tempo
+  register: prom_tempo_exists
+  changed_when: false
+  failed_when: false
+  become: false
+
+- name: Déterminer les fonctionnalités Prometheus actives
+  ansible.builtin.set_fact:
+    prom_dns_sd_active: "{{ (prom_srv_check.stdout | trim | length) > 0 }}"
+    prom_rules_active: "{{ (prometheus_enable_rules | bool) or (prom_rules_live_stat.stat.exists | bool) }}"
+    prom_alertmanager_active: "{{ prom_am_exists.rc == 0 }}"
+    prom_tempo_active: "{{ prom_tempo_exists.rc == 0 }}"
+
+# --- Staging & Validation AVANT déploiement (promtool check config / rules / test) ---
+- name: Générer prometheus.yml dans le répertoire de staging
+  ansible.builtin.template:
+    src: prometheus.yml.j2
+    dest: "{{ monitoring_base_dir }}/prometheus-staging/prometheus.yml"
+    mode: "0644"
+  become: false
+
+- name: Copier les règles d'alerte statiques (sans Jinja2 !) dans le répertoire de staging
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../../configs/prometheus/regles/alertes.yml"
+    dest: "{{ monitoring_base_dir }}/prometheus-staging/regles/alertes.yml"
+    mode: "0644"
+  when: prom_rules_active | bool
+  become: false
+
+- name: Copier les tests unitaires des règles d'alerte dans le répertoire de staging
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../../configs/prometheus/tests/alertes-test.yml"
+    dest: "{{ monitoring_base_dir }}/prometheus-staging/tests/alertes-test.yml"
+    mode: "0644"
+  when: prom_rules_active | bool
+  become: false
+
+- name: Valider la configuration Prometheus avec promtool check config avant déploiement
+  ansible.builtin.command:
+    argv:
+      - podman
+      - run
+      - --rm
+      - --entrypoint
+      - promtool
+      - -v
+      - "{{ monitoring_base_dir }}/prometheus-staging:/etc/prometheus:ro"
+      - "{{ prometheus_image }}"
+      - check
+      - config
+      - /etc/prometheus/prometheus.yml
+  register: promtool_config_check
+  changed_when: false
+  become: false
+
+- name: Valider la syntaxe des règles d'alerte avec promtool check rules
+  ansible.builtin.command:
+    argv:
+      - podman
+      - run
+      - --rm
+      - --entrypoint
+      - promtool
+      - -v
+      - "{{ monitoring_base_dir }}/prometheus-staging:/etc/prometheus:ro"
+      - "{{ prometheus_image }}"
+      - check
+      - rules
+      - /etc/prometheus/regles/alertes.yml
+  register: promtool_rules_check
+  changed_when: false
+  when: prom_rules_active | bool
+  become: false
+
+- name: Exécuter les tests unitaires des alertes avec promtool test rules (bloque si échec)
+  ansible.builtin.command:
+    argv:
+      - podman
+      - run
+      - --rm
+      - --entrypoint
+      - promtool
+      - -v
+      - "{{ monitoring_base_dir }}/prometheus-staging:/etc/prometheus:ro"
+      - "{{ prometheus_image }}"
+      - test
+      - rules
+      - /etc/prometheus/tests/alertes-test.yml
+  register: promtool_tests_check
+  changed_when: false
+  when: prom_rules_active | bool
+  become: false
+
+# --- Déploiement dans le répertoire monté en lecture seule (:ro) ---
+- name: Déployer la configuration validée prometheus.yml dans le répertoire monté
+  ansible.builtin.copy:
+    src: "{{ monitoring_base_dir }}/prometheus-staging/prometheus.yml"
+    dest: "{{ monitoring_base_dir }}/prometheus/prometheus.yml"
+    remote_src: true
+    mode: "0644"
+  register: prom_cfg_deployed
+  become: false
+
+- name: Déployer les règles d'alerte validées dans le répertoire monté
+  ansible.builtin.copy:
+    src: "{{ monitoring_base_dir }}/prometheus-staging/regles/alertes.yml"
+    dest: "{{ monitoring_base_dir }}/prometheus/regles/alertes.yml"
+    remote_src: true
+    mode: "0644"
+  register: prom_rules_deployed
+  when: prom_rules_active | bool
+  become: false
+
+# --- Volume nommé et conteneur Prometheus rootless ---
+- name: S'assurer que le volume nommé prometheus-data existe
+  containers.podman.podman_volume:
+    name: prometheus-data
+    state: present
+  become: false
+
+- name: Déployer le conteneur Prometheus v3 (rootless, réseau {{ podman_network_name }}, DNS {{ vm_ip }})
+  containers.podman.podman_container:
+    name: prometheus
+    image: "{{ prometheus_image }}"
+    state: started
+    restart_policy: always
+    network:
+      - "{{ podman_network_name }}"
+    dns:
+      - "{{ vm_ip }}"
+    volumes:
+      - "{{ monitoring_base_dir }}/prometheus:/etc/prometheus:ro"
+      - "prometheus-data:/prometheus"
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time={{ prometheus_retention_time }}"
+      - "--storage.tsdb.retention.size={{ prometheus_retention_size }}"
+      - "--web.enable-lifecycle"
+      - "--web.external-url=http://{{ prometheus_hostname }}:{{ traefik_web_port }}"
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.prometheus.rule: "Host(`{{ prometheus_hostname }}`)"
+      traefik.http.routers.prometheus.entrypoints: "web"
+      traefik.http.services.prometheus.loadbalancer.server.port: "9090"
+  register: prom_container
+  become: false
+
+- name: Attendre que Prometheus soit prêt (/-/ready -> HTTP 200 via Traefik)
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/-/ready"
+    headers:
+      Host: "{{ prometheus_hostname }}"
+    status_code: 200
+  register: prom_ready_check
+  retries: 20
+  delay: 2
+  until: prom_ready_check.status == 200
+  changed_when: false
+  become: false
+
+# Rechargement à chaud sans redémarrer le conteneur (et jamais juste après sa création !)
+- name: Recharger la configuration Prometheus à chaud via POST /-/reload
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/-/reload"
+    method: POST
+    headers:
+      Host: "{{ prometheus_hostname }}"
+    status_code: 200
+  when:
+    - (prom_cfg_deployed.changed | default(false)) or (prom_rules_deployed.changed | default(false))
+    - not (prom_container.changed | default(false))
+  changed_when: true
+  become: false
+
+- name: Récupérer la liste des cibles actives depuis l'API Prometheus
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/v1/targets"
+    headers:
+      Host: "{{ prometheus_hostname }}"
+      Accept: "application/json"
+    status_code: 200
+  register: prom_targets_api
+  changed_when: false
+  become: false
+
+- name: Afficher le résumé de Prometheus et de ses cibles détectées
+  ansible.builtin.debug:
+    msg:
+      - "URL Prometheus       : http://{{ prometheus_hostname }}:{{ traefik_web_port }}"
+      - "Mode découverte node : {{ 'DNS SRV (dns_sd_configs)' if (prom_dns_sd_active | bool) else 'Statique (' ~ vm_fqdn ~ ':' ~ node_exporter_port ~ ')' }}"
+      - "Règles d'alerte      : {{ 'Activées et testées (promtool OK)' if (prom_rules_active | bool) else 'Non activées (Étape 3)' }}"
+      - "Alertmanager relié   : {{ 'Oui (alertmanager:9093)' if (prom_alertmanager_active | bool) else 'Non (Étape 4)' }}"
+      - "Cible Tempo active   : {{ 'Oui (tempo:3200)' if (prom_tempo_active | bool) else 'Non (Étape 6)' }}"
+      - "Nombre de cibles     : {{ prom_targets_api.json.data.activeTargets | length }}"

@@ -1,0 +1,43 @@
+---
+# =============================================================================
+# Modèle de secrets — Ansible Vault (NE CONTIENT AUCUN VRAI SECRET)
+# =============================================================================
+# Mise en place :
+#   1. Copier ce fichier :
+#        cp group_vars/vault.yml.example group_vars/vault.yml
+#   2. Remplacer chaque valeur factice par un secret fort.
+#   3. Chiffrer le fichier avec Ansible Vault (AES-256) :
+#        ansible-vault encrypt group_vars/vault.yml
+#   4. Ne JAMAIS committer group_vars/vault.yml (ignoré dans .gitignore).
+# =============================================================================
+
+# --- Socle & Netbox (TP1) ---
+# Mots de passe >= 8 caractères
+vault_postgres_password: "CHANGE_ME_POSTGRES_PASSWORD"
+vault_redis_password: "CHANGE_ME_REDIS_PASSWORD"
+vault_netbox_superuser_password: "CHANGE_ME_NETBOX_ADMIN_PASSWORD"
+# Clé secrète Django >= 50 caractères (ex. openssl rand -hex 32)
+vault_netbox_secret_key: "CHANGE_ME_GENERATE_WITH_OPENSSL_RAND_HEX_32_AT_LEAST_50_CHARS"
+# Jeton API Netbox >= 40 caractères (ex. openssl rand -hex 20)
+vault_netbox_api_token: "CHANGE_ME_GENERATE_WITH_OPENSSL_RAND_HEX_20_40C"
+
+# --- IAM FreeIPA & Sauvegardes Restic (TP2) ---
+# Mots de passe >= 8 caractères
+vault_ipa_admin_password: "CHANGE_ME_IPA_ADMIN_PASSWORD"
+vault_ipa_dm_password: "CHANGE_ME_IPA_DIRECTORY_MANAGER_PASSWORD"
+vault_ipa_users_password: "CHANGE_ME_IPA_USERS_INITIAL_PASSWORD"
+vault_restic_password: "CHANGE_ME_RESTIC_REPO_PASSWORD"
+
+# --- Observabilité / Grafana (TP3) ---
+# Mot de passe >= 8 caractères
+vault_grafana_admin_password: "CHANGE_ME_GRAFANA_ADMIN_PASSWORD"
+
+# --- Authentification SSO / Keycloak & oauth2-proxy (TP4) ---
+# Mots de passe >= 8 caractères
+vault_keycloak_admin_password: "CHANGE_ME_KEYCLOAK_ADMIN_PASSWORD"
+vault_keycloak_db_password: "CHANGE_ME_KEYCLOAK_DB_PASSWORD"
+vault_ipa_keycloak_password: "CHANGE_ME_IPA_KEYCLOAK_BIND_PASSWORD"
+# Secret client OIDC >= 16 caractères (ex. openssl rand -hex 16)
+vault_portail_client_secret: "CHANGE_ME_OIDC_CLIENT_SECRET_16C"
+# Secret de chiffrement cookie : EXACTEMENT 32 caractères (ex. openssl rand -hex 16)
+vault_oauth2_proxy_cookie_secret: "00000000000000000000000000000000"

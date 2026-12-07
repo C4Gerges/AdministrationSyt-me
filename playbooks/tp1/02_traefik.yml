@@ -1,0 +1,14 @@
+---
+# =============================================================================
+# TP1 — Étape 3 : Passerelle HTTP Traefik v3 (rootless) + service whoami
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp1/02_traefik.yml
+
+- name: "TP1 / Étape 3 — Déploiement de Traefik (Podman rootless) et whoami"
+  hosts: infra
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+  roles:
+    - role: traefik

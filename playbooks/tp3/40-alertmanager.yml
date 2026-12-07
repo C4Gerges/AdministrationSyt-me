@@ -1,0 +1,15 @@
+---
+# =============================================================================
+# TP3 — Étape 4 : Alertmanager + Mailpit (regroupement, inhibition, SMTP)
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp3/40-alertmanager.yml
+
+- name: "TP3 / Étape 4 — Déploiement de Mailpit, Alertmanager (validé par amtool) et raccordement Prometheus"
+  hosts: cible
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+  roles:
+    - role: alertmanager
+    - role: prometheus

@@ -1,0 +1,23 @@
+---
+podman_network_name: "infra_net"
+infra_domain: "tp.lan"
+
+postgres_image: "docker.io/library/postgres:15-alpine"
+redis_image: "docker.io/library/redis:7-alpine"
+netbox_image: "docker.io/netboxcommunity/netbox:v4.1"
+
+traefik_web_port: 8080
+netbox_hostname: "netbox.{{ infra_domain }}"
+netbox_stack_dir: "{{ ansible_facts['user_dir'] }}/netbox-stack"
+
+netbox_db_name: "netbox"
+netbox_db_user: "netbox"
+netbox_superuser_name: "admin"
+netbox_superuser_email: "admin@{{ infra_domain }}"
+
+netbox_auto_seed: true
+netbox_site_name: "TP-Infra"
+netbox_site_slug: "tp-infra"
+netbox_cluster_type_name: "VM-Local"
+netbox_cluster_type_slug: "vm-local"
+netbox_cluster_name: "Cluster-TP"

@@ -1,0 +1,15 @@
+---
+# =============================================================================
+# TP3 — Étape 0 : Exposer les métriques de la VM (node_exporter natif)
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp3/00-node-exporter.yml
+# (Ajoutez -K si votre compte demande un mot de passe sudo)
+
+- name: "TP3 / Étape 0 — Installation et configuration de node_exporter sur l'hôte"
+  hosts: cible
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+  roles:
+    - role: node_exporter

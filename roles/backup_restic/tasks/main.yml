@@ -1,0 +1,85 @@
+---
+# =============================================================================
+# Rôle backup_restic — TP2 / Étape 6 : Sauvegarde chiffrée (Restic + cron)
+# Sauvegarde l'ÉTAT (PostgreSQL Netbox + données FreeIPA), jamais la config Git
+# =============================================================================
+
+- name: Vérifier que le mot de passe du dépôt Restic est présent dans Ansible Vault
+  ansible.builtin.assert:
+    that:
+      - vault_restic_password is defined and (vault_restic_password | length) >= 8
+    fail_msg: "Variable vault_restic_password absente ou trop courte (< 8 chars) dans group_vars/vault.yml."
+    quiet: true
+
+- name: Installer restic et cron
+  ansible.builtin.apt:
+    name:
+      - restic
+      - cron
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  become: true
+
+- name: S'assurer que le démon cron est démarré et activé au boot
+  ansible.builtin.systemd:
+    name: cron
+    state: started
+    enabled: true
+  become: true
+
+- name: Créer les répertoires nécessaires pour Restic, les scripts et les logs
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ restic_password_file | dirname }}", mode: "0700" }
+    - { path: "{{ backup_script_path | dirname }}", mode: "0755" }
+    - { path: "{{ backup_log_file | dirname }}", mode: "0755" }
+    - { path: "{{ restic_repo_path }}", mode: "0700" }
+  become: false
+
+- name: Déposer le fichier de mot de passe Restic depuis Ansible Vault (chmod 0600)
+  ansible.builtin.copy:
+    dest: "{{ restic_password_file }}"
+    content: "{{ restic_password }}\n"
+    mode: "0600"
+  no_log: true
+  become: false
+
+- name: Initialiser le dépôt chiffré Restic ({{ restic_repo_path }}) s'il n'existe pas encore
+  ansible.builtin.command:
+    argv:
+      - restic
+      - -r
+      - "{{ restic_repo_path }}"
+      - --password-file
+      - "{{ restic_password_file }}"
+      - init
+    creates: "{{ restic_repo_path }}/config"
+  become: false
+
+- name: Déployer le script de sauvegarde automatisée ({{ backup_script_path }})
+  ansible.builtin.template:
+    src: backup-infra.sh.j2
+    dest: "{{ backup_script_path }}"
+    mode: "0700"
+  become: false
+
+- name: Planifier la sauvegarde nocturne via cron ({{ backup_cron_hour }}h{{ backup_cron_minute }})
+  ansible.builtin.cron:
+    name: "Sauvegarde nocturne infrastructure (Netbox + FreeIPA -> Restic)"
+    minute: "{{ backup_cron_minute }}"
+    hour: "{{ backup_cron_hour }}"
+    job: "{{ backup_script_path }} >> {{ backup_log_file }} 2>&1"
+    state: present
+  become: false
+
+- name: Afficher le résumé de la configuration Restic
+  ansible.builtin.debug:
+    msg:
+      - "Dépôt Restic chiffré : {{ restic_repo_path }}"
+      - "Script de sauvegarde : {{ backup_script_path }}"
+      - "Planification cron   : tous les jours à {{ backup_cron_hour }}h{{ backup_cron_minute }}"
+      - "Fichier de logs      : {{ backup_log_file }}"

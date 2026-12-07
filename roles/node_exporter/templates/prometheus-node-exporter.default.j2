@@ -1,0 +1,6 @@
+# Géré par Ansible (rôle node_exporter — TP3 / Étape 0)
+# Collecteur textfile pour les métriques applicatives (*.prom, ex. sauvegarde.prom)
+# et collecteur systemd limité aux unités critiques de la VM.
+# Note : [.] dans l'expression régulière Go RE2 correspond au point littéral sans
+# ambiguïté d'échappement dans systemd EnvironmentFile.
+ARGS="--collector.textfile.directory={{ node_exporter_textfile_dir }}{% if node_exporter_systemd_flag | length > 0 and node_exporter_systemd_units | length > 0 %} --collector.systemd {{ node_exporter_systemd_flag }}=({{ node_exporter_systemd_units | join('|') }})[.]service{% endif %}"

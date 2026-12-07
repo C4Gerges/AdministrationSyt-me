@@ -1,0 +1,199 @@
+---
+# =============================================================================
+# Rôle grafana — TP3 / Étape 5 (& Étape 6 : source Tempo)
+# Provisioning déclaratif (sources + Node Exporter Full 1860 + Infrastructure)
+# =============================================================================
+
+- name: Vérifier que le mot de passe admin Grafana est présent dans Ansible Vault
+  ansible.builtin.assert:
+    that:
+      - vault_grafana_admin_password is defined and (vault_grafana_admin_password | length) >= 8
+    fail_msg: >-
+      Variable vault_grafana_admin_password absente ou trop courte (< 8 chars) dans group_vars/vault.yml.
+      Éditez le coffre : ansible-vault edit group_vars/vault.yml
+    quiet: true
+
+- name: Créer l'arborescence de provisioning et de tableaux de bord Grafana
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ monitoring_base_dir }}/grafana"
+    - "{{ monitoring_base_dir }}/grafana/provisioning"
+    - "{{ monitoring_base_dir }}/grafana/provisioning/datasources"
+    - "{{ monitoring_base_dir }}/grafana/provisioning/dashboards"
+    - "{{ monitoring_base_dir }}/grafana/dashboards"
+    - "{{ monitoring_base_dir }}/grafana/cache"
+  become: false
+
+- name: Vérifier si le conteneur Tempo existe (provisioning automatique de la source Tempo)
+  ansible.builtin.command: podman container exists tempo
+  register: grafana_tempo_exists
+  changed_when: false
+  failed_when: false
+  become: false
+  when: grafana_enable_tempo == 'auto'
+
+- name: Déterminer si la source de données Tempo doit être provisionnée
+  ansible.builtin.set_fact:
+    grafana_tempo_active: >-
+      {{
+        (grafana_tempo_exists.rc == 0)
+        if (grafana_enable_tempo == 'auto')
+        else (grafana_enable_tempo | bool)
+      }}
+
+# --- 1. Provisioning des sources de données (UID fixes : prometheus & tempo) ---
+- name: Provisionner la source de données Prometheus (uid fixe '{{ grafana_prometheus_uid }}')
+  ansible.builtin.template:
+    src: datasource-prometheus.yml.j2
+    dest: "{{ monitoring_base_dir }}/grafana/provisioning/datasources/prometheus.yml"
+    mode: "0644"
+  register: grafana_ds_prom
+  become: false
+
+- name: Provisionner la source de données Tempo (uid fixe '{{ grafana_tempo_uid }}')
+  ansible.builtin.template:
+    src: datasource-tempo.yml.j2
+    dest: "{{ monitoring_base_dir }}/grafana/provisioning/datasources/tempo.yml"
+    mode: "0644"
+  register: grafana_ds_tempo
+  when: grafana_tempo_active | bool
+  become: false
+
+# --- 2. Provisioning du fournisseur de tableaux de bord ---
+- name: Provisionner la déclaration du répertoire de tableaux de bord
+  ansible.builtin.template:
+    src: dashboards.yml.j2
+    dest: "{{ monitoring_base_dir }}/grafana/provisioning/dashboards/dashboards.yml"
+    mode: "0644"
+  register: grafana_dash_prov
+  become: false
+
+# --- 3. Import du dashboard communautaire Node Exporter Full (ID 1860, révision figée) ---
+- name: Télécharger Node Exporter Full (ID {{ grafana_node_exporter_dashboard_id }}, révision {{ grafana_node_exporter_dashboard_rev }}) en cache local
+  ansible.builtin.get_url:
+    url: "https://grafana.com/api/dashboards/{{ grafana_node_exporter_dashboard_id }}/revisions/{{ grafana_node_exporter_dashboard_rev }}/download"
+    dest: "{{ monitoring_base_dir }}/grafana/cache/node-exporter-full-rev{{ grafana_node_exporter_dashboard_rev }}.json"
+    mode: "0644"
+    force: false
+    timeout: 30
+  become: false
+
+- name: Lire le JSON en cache de Node Exporter Full
+  ansible.builtin.slurp:
+    src: "{{ monitoring_base_dir }}/grafana/cache/node-exporter-full-rev{{ grafana_node_exporter_dashboard_rev }}.json"
+  register: grafana_ne_dashboard_raw
+  become: false
+
+- name: Déployer Node Exporter Full en remplaçant les variables ${DS_...} par l'UID fixe '{{ grafana_prometheus_uid }}'
+  ansible.builtin.copy:
+    content: >-
+      {{
+        (grafana_ne_dashboard_raw.content | b64decode)
+        | regex_replace('\$\{DS_[^}]+\}', grafana_prometheus_uid)
+      }}
+    dest: "{{ monitoring_base_dir }}/grafana/dashboards/node-exporter-full.json"
+    mode: "0644"
+  register: grafana_dash_ne
+  become: false
+
+# --- 4. Déploiement de notre tableau de bord personnalisé Infrastructure ---
+- name: Déployer le tableau de bord personnalisé Infrastructure (versionné dans configs/grafana/dashboards/)
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../../configs/grafana/dashboards/infrastructure.json"
+    dest: "{{ monitoring_base_dir }}/grafana/dashboards/infrastructure.json"
+    mode: "0644"
+  register: grafana_dash_infra
+  become: false
+
+# --- 5. Volume nommé et conteneur Grafana rootless ---
+- name: S'assurer que le volume nommé grafana-data existe
+  containers.podman.podman_volume:
+    name: grafana-data
+    state: present
+  become: false
+
+- name: Déployer le conteneur Grafana (mot de passe depuis Vault, provisioning en lecture seule)
+  containers.podman.podman_container:
+    name: grafana
+    image: "{{ grafana_image }}"
+    state: started
+    restart_policy: always
+    network:
+      - "{{ podman_network_name }}"
+    env:
+      GF_SECURITY_ADMIN_USER: "{{ grafana_admin_user }}"
+      GF_SECURITY_ADMIN_PASSWORD: "{{ grafana_admin_password }}"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_SERVER_ROOT_URL: "http://{{ grafana_hostname }}:{{ traefik_web_port }}"
+      GF_DATABASE_WAL: "true"
+    volumes:
+      - "grafana-data:/var/lib/grafana"
+      - "{{ monitoring_base_dir }}/grafana/provisioning:/etc/grafana/provisioning:ro"
+      - "{{ monitoring_base_dir }}/grafana/dashboards:/var/lib/grafana/dashboards:ro"
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.grafana.rule: "Host(`{{ grafana_hostname }}`)"
+      traefik.http.routers.grafana.entrypoints: "web"
+      traefik.http.services.grafana.loadbalancer.server.port: "3000"
+  register: grafana_container
+  no_log: true
+  become: false
+
+- name: Attendre que Grafana soit prêt (/api/health -> HTTP 200 via Traefik)
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/health"
+    headers:
+      Host: "{{ grafana_hostname }}"
+    status_code: 200
+  register: grafana_health
+  retries: 120
+  delay: 3
+  until: grafana_health.status == 200
+  changed_when: false
+  become: false
+
+# Rechargement à chaud du provisioning Grafana si un fichier a changé sur un conteneur déjà actif
+- name: Recharger les sources de données provisionnées dans Grafana via l'API Admin
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/admin/provisioning/datasources/reload"
+    method: POST
+    headers:
+      Host: "{{ grafana_hostname }}"
+    url_username: "{{ grafana_admin_user }}"
+    url_password: "{{ grafana_admin_password }}"
+    force_basic_auth: true
+    status_code: 200
+  when:
+    - (grafana_ds_prom.changed | default(false)) or (grafana_ds_tempo.changed | default(false))
+    - not (grafana_container.changed | default(false))
+  no_log: true
+  changed_when: true
+  become: false
+
+- name: Recharger les tableaux de bord provisionnés dans Grafana via l'API Admin
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ traefik_web_port }}/api/admin/provisioning/dashboards/reload"
+    method: POST
+    headers:
+      Host: "{{ grafana_hostname }}"
+    url_username: "{{ grafana_admin_user }}"
+    url_password: "{{ grafana_admin_password }}"
+    force_basic_auth: true
+    status_code: 200
+  when:
+    - (grafana_dash_prov.changed | default(false)) or (grafana_dash_ne.changed | default(false)) or (grafana_dash_infra.changed | default(false))
+    - not (grafana_container.changed | default(false))
+  no_log: true
+  changed_when: true
+  become: false
+
+- name: Afficher le résumé du déploiement Grafana
+  ansible.builtin.debug:
+    msg:
+      - "URL Grafana : http://{{ grafana_hostname }}:{{ traefik_web_port }} (utilisateur : {{ grafana_admin_user }}, mot de passe : Vault)"
+      - "Sources     : Prometheus (uid={{ grafana_prometheus_uid }}){{ ', Tempo (uid=' ~ grafana_tempo_uid ~ ')' if (grafana_tempo_active | bool) else '' }}"
+      - "Dashboards  : Node Exporter Full (ID {{ grafana_node_exporter_dashboard_id }} rev {{ grafana_node_exporter_dashboard_rev }}) + Infrastructure (tp3-infrastructure)"

@@ -1,0 +1,16 @@
+---
+# =============================================================================
+# TP1 — Étape 6 : Synchronisation automatique Netbox -> BIND9
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp1/05_sync_netbox_dns.yml --ask-vault-pass
+# (Ajoutez -K si votre utilisateur nécessite un mot de passe sudo)
+
+- name: "TP1 / Étape 6 — Synchronisation de l'inventaire IPAM Netbox vers la zone DNS BIND9"
+  hosts: infra
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+    - ../../group_vars/vault.yml
+  roles:
+    - role: netbox_dns_sync

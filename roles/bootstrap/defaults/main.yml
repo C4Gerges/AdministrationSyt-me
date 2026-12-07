@@ -1,0 +1,12 @@
+---
+bootstrap_apt_upgrade: true
+podman_network_name: "infra_net"
+
+bootstrap_packages:
+  - podman
+  - slirp4netns
+  - fuse-overlayfs
+  - uidmap
+  - dbus-user-session
+  - curl
+  - ca-certificates

@@ -1,0 +1,78 @@
+# =============================================================================
+# Configuration Prometheus — Générée par Ansible (TP3)
+# =============================================================================
+
+global:
+  scrape_interval: {{ prometheus_scrape_interval }}
+  evaluation_interval: {{ prometheus_evaluation_interval }}
+
+{% if prom_alertmanager_active | bool %}
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - "alertmanager:9093"
+
+{% endif %}
+{% if prom_rules_active | bool %}
+rule_files:
+  - "/etc/prometheus/regles/*.yml"
+
+{% endif %}
+scrape_configs:
+  # 1. Auto-supervision de Prometheus (TSDB, ingestion, alertes)
+  - job_name: "prometheus"
+    static_configs:
+      - targets:
+          - "localhost:9090"
+        labels:
+          instance: "{{ vm_hostname | lower }}"
+
+  # 2. Métriques système de la VM (node_exporter)
+  - job_name: "node"
+{% if prom_dns_sd_active | bool %}
+    dns_sd_configs:
+      - names:
+          - "_{{ netbox_node_exporter_service_name }}._{{ netbox_node_exporter_protocol }}.{{ infra_domain }}"
+        type: SRV
+        refresh_interval: 30s
+    relabel_configs:
+      - source_labels: [__meta_dns_srv_record_target]
+        regex: '([^.]+).*'
+        target_label: instance
+        replacement: '$1'
+{% else %}
+    static_configs:
+      - targets:
+          - "{{ vm_fqdn }}:{{ node_exporter_port }}"
+        labels:
+          instance: "{{ vm_hostname | lower }}"
+{% endif %}
+
+  # 3. Passerelle HTTP Traefik (métriques par entrypoint, routeur et service)
+  - job_name: "traefik"
+    static_configs:
+      - targets:
+          - "traefik:8081"
+        labels:
+          instance: "{{ vm_hostname | lower }}"
+{% if prom_alertmanager_active | bool %}
+
+  # 4. Alertmanager (auto-supervision des notifications)
+  - job_name: "alertmanager"
+    static_configs:
+      - targets:
+          - "alertmanager:9093"
+        labels:
+          instance: "{{ vm_hostname | lower }}"
+{% endif %}
+{% if prom_tempo_active | bool %}
+
+  # 5. Tempo (métriques du backend de traces distribuées OTLP)
+  - job_name: "tempo"
+    static_configs:
+      - targets:
+          - "tempo:3200"
+        labels:
+          instance: "{{ vm_hostname | lower }}"
+{% endif %}

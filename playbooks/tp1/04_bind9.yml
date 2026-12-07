@@ -1,0 +1,15 @@
+---
+# =============================================================================
+# TP1 — Étape 5 : Serveur DNS BIND9 faisant autorité sur tp.lan
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp1/04_bind9.yml
+# (Ajoutez -K si votre utilisateur nécessite un mot de passe sudo)
+
+- name: "TP1 / Étape 5 — Déploiement et configuration du serveur DNS BIND9"
+  hosts: infra
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+  roles:
+    - role: bind9

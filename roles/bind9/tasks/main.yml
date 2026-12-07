@@ -1,0 +1,168 @@
+---
+# =============================================================================
+# Rôle bind9 — Étape 5 : Serveur DNS faisant autorité sur {{ infra_domain }}
+# =============================================================================
+
+- name: Installer bind9 et les utilitaires DNS (rndc, dig, named-checkzone)
+  ansible.builtin.apt:
+    name:
+      - bind9
+      - bind9utils
+      - dnsutils
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  become: true
+
+- name: Créer le répertoire des fichiers de zone ({{ bind_zones_dir }})
+  ansible.builtin.file:
+    path: "{{ bind_zones_dir }}"
+    state: directory
+    owner: root
+    group: bind
+    mode: "0755"
+  become: true
+
+- name: Initialiser le fichier d'extension DNS TP2 ({{ bind_ipa_zone_file }}) s'il n'existe pas encore
+  ansible.builtin.copy:
+    dest: "{{ bind_ipa_zone_file }}"
+    content: "; Fichier d'extension DNS TP2 (alimenté par playbooks/tp2/10-dns-ipa.yml)\n"
+    owner: root
+    group: bind
+    mode: "0644"
+    force: false
+  become: true
+  when: bind_ipa_zone_file is defined
+
+- name: Vérifier si le fichier de zone {{ bind_zone_file }} existe déjà
+  ansible.builtin.stat:
+    path: "{{ bind_zone_file }}"
+  register: bind_zone_stat
+  become: true
+
+- name: Déployer le fichier de zone initial {{ bind_zone_file }} (avant le démarrage de named)
+  ansible.builtin.template:
+    src: db.tp.lan.j2
+    dest: "{{ bind_zone_file }}"
+    owner: root
+    group: bind
+    mode: "0644"
+    validate: "named-checkzone {{ infra_domain }} %s"
+  become: true
+  when: not bind_zone_stat.stat.exists or (bind_force_reset_zone | bool)
+  notify: Reload bind9 zones
+
+- name: Déployer /etc/bind/named.conf.options (écoute locale + forwarders)
+  ansible.builtin.template:
+    src: named.conf.options.j2
+    dest: /etc/bind/named.conf.options
+    owner: root
+    group: bind
+    mode: "0644"
+    validate: "named-checkconf %s"
+  become: true
+  notify: Restart bind9
+
+- name: Déclarer la zone {{ infra_domain }} dans /etc/bind/named.conf.local
+  ansible.builtin.template:
+    src: named.conf.local.j2
+    dest: /etc/bind/named.conf.local
+    owner: root
+    group: bind
+    mode: "0644"
+    validate: "named-checkconf %s"
+  become: true
+  notify: Restart bind9
+
+- name: Valider la configuration complète de BIND9 (named-checkconf)
+  ansible.builtin.command: named-checkconf
+  become: true
+  changed_when: false
+
+- name: Activer et démarrer le service BIND9 (named)
+  ansible.builtin.systemd:
+    name: named
+    state: started
+    enabled: true
+  become: true
+
+- name: Appliquer immédiatement les redémarrages/rechargements BIND9 en attente
+  ansible.builtin.meta: flush_handlers
+
+# --- Configuration de la résolution DNS locale de la VM (requis pour SOCKS et TP2) ---
+- name: Vérifier si systemd-resolved est actif sur la VM
+  ansible.builtin.systemd:
+    name: systemd-resolved
+  register: bind_resolved_status
+  failed_when: false
+  become: true
+
+- name: Créer /etc/systemd/resolved.conf.d si systemd-resolved est actif
+  ansible.builtin.file:
+    path: /etc/systemd/resolved.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+  when: (bind_resolved_status.status | default({})).ActiveState | default('') == 'active'
+
+- name: Router les requêtes *.{{ infra_domain }} de systemd-resolved vers bind9 (127.0.0.1)
+  ansible.builtin.copy:
+    dest: "/etc/systemd/resolved.conf.d/10-bind9-{{ infra_domain | replace('.', '-') }}.conf"
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Route les résolutions *.{{ infra_domain }} de la VM (et du tunnel SSH SOCKS) vers bind9
+      [Resolve]
+      DNS=127.0.0.1
+      Domains=~{{ infra_domain }}
+      DNSSEC=no
+  become: true
+  when: (bind_resolved_status.status | default({})).ActiveState | default('') == 'active'
+  notify: Restart systemd-resolved
+
+- name: Configurer /etc/resolv.conf pour interroger bind9 en priorité (si systemd-resolved inactif)
+  ansible.builtin.lineinfile:
+    path: /etc/resolv.conf
+    regexp: '^nameserver\s+127\.0\.0\.1$'
+    line: "nameserver 127.0.0.1"
+    insertbefore: BOF
+  become: true
+  when: (bind_resolved_status.status | default({})).ActiveState | default('') != 'active'
+
+- name: Appliquer le redémarrage de systemd-resolved si modifié
+  ansible.builtin.meta: flush_handlers
+
+# --- Vérifications DNS ---
+- name: Vérifier la résolution directe de {{ vm_hostname }}.{{ infra_domain }} sur bind9
+  ansible.builtin.command: "dig @127.0.0.1 {{ vm_hostname }}.{{ infra_domain }} A +short"
+  register: bind_dig_vm
+  changed_when: false
+
+- name: Vérifier la résolution wildcard (whoami.{{ infra_domain }}) sur bind9
+  ansible.builtin.command: "dig @127.0.0.1 whoami.{{ infra_domain }} A +short"
+  register: bind_dig_wildcard
+  changed_when: false
+
+- name: Vérifier la résolution via le résolveur par défaut de la VM (sans @127.0.0.1)
+  ansible.builtin.command: "dig +short netbox.{{ infra_domain }}"
+  register: bind_dig_system
+  changed_when: false
+
+- name: Afficher les résultats des vérifications DNS
+  ansible.builtin.debug:
+    msg:
+      - "dig @127.0.0.1 {{ vm_hostname }}.{{ infra_domain }} -> {{ bind_dig_vm.stdout }}"
+      - "dig @127.0.0.1 whoami.{{ infra_domain }} -> {{ bind_dig_wildcard.stdout }}"
+      - "dig +short netbox.{{ infra_domain }} (résolveur système) -> {{ bind_dig_system.stdout }}"
+
+- name: S'assurer que la résolution DNS système retourne bien l'IP de la VM ({{ vm_ip }})
+  ansible.builtin.assert:
+    that:
+      - vm_ip in bind_dig_wildcard.stdout_lines
+      - vm_ip in bind_dig_system.stdout_lines
+    fail_msg: >-
+      La résolution DNS ne retourne pas {{ vm_ip }}.
+      Vérifiez `systemctl status named`, `resolvectl status` et `dig @127.0.0.1 whoami.{{ infra_domain }}`.

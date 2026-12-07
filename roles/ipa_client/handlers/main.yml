@@ -1,0 +1,12 @@
+---
+- name: Restart sssd
+  ansible.builtin.systemd:
+    name: sssd
+    state: restarted
+    enabled: true
+  become: true
+
+- name: Reload ssh
+  ansible.builtin.shell: "systemctl reload ssh 2>/dev/null || systemctl reload sshd"
+  become: true
+  changed_when: true

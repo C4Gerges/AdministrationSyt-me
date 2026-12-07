@@ -1,0 +1,27 @@
+---
+# =============================================================================
+# TP2 — Playbook maître (déploiement complet & test d'idempotence du TP2)
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp2/site.yml --ask-vault-pass
+# (Ajoutez -K si votre utilisateur nécessite un mot de passe sudo)
+
+- name: Importer l'étape 0a — Préparation de la VM (FQDN, swap, sysctl, pull FreeIPA)
+  ansible.builtin.import_playbook: 00-prepa.yml
+
+- name: Importer l'étape 0b — Publication DNS FreeIPA (A, SRV, TXT via $INCLUDE)
+  ansible.builtin.import_playbook: 10-dns-ipa.yml
+
+- name: Importer l'étape 1 — Serveur FreeIPA conteneurisé (Podman rootless)
+  ansible.builtin.import_playbook: 20-freeipa.yml
+
+- name: Importer l'étape 2 — Groupes, utilisateurs et clés SSH comme du code
+  ansible.builtin.import_playbook: 30-identites.yml
+
+- name: Importer l'étape 3 — Inscription de la VM dans le domaine (SSSD + DNS SRV)
+  ansible.builtin.import_playbook: 40-client.yml
+
+- name: Importer l'étape 4 — Contrôle d'accès centralisé (HBAC + sudo)
+  ansible.builtin.import_playbook: 50-acces.yml
+
+- name: Importer l'étape 6 — Sauvegarde automatisée chiffrée (Restic + cron)
+  ansible.builtin.import_playbook: 60-sauvegarde.yml

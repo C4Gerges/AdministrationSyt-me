@@ -1,0 +1,86 @@
+---
+# =============================================================================
+# Rôle dns_ipa — TP2 / Étape 0b : Publication DNS FreeIPA (A, SRV, TXT)
+# via un fichier $INCLUDE préservé lors des synchronisations Netbox -> BIND9
+# =============================================================================
+
+- name: Vérifier que le fichier de zone BIND9 principal ({{ bind_zone_file }}) existe
+  ansible.builtin.stat:
+    path: "{{ bind_zone_file }}"
+  register: dns_ipa_main_zone_stat
+  become: true
+
+- name: Exiger que BIND9 (TP1) soit déjà déployé avant la publication des enregistrements FreeIPA
+  ansible.builtin.assert:
+    that:
+      - dns_ipa_main_zone_stat.stat.exists
+    fail_msg: >-
+      Le fichier de zone {{ bind_zone_file }} est introuvable.
+      Terminez d'abord le TP1 (playbooks/tp1/04_bind9.yml) avant de lancer le TP2.
+
+- name: Déployer le fichier d'extension DNS FreeIPA ({{ bind_ipa_zone_file }})
+  ansible.builtin.template:
+    src: db.tp.lan.ipa.j2
+    dest: "{{ bind_ipa_zone_file }}"
+    owner: root
+    group: bind
+    mode: "0644"
+  become: true
+  notify: Reload bind9 for IPA zone
+
+- name: S'assurer que {{ bind_zone_file }} inclut {{ bind_ipa_zone_file }} via $INCLUDE
+  ansible.builtin.lineinfile:
+    path: "{{ bind_zone_file }}"
+    regexp: '^\$INCLUDE\s+{{ bind_ipa_zone_file | regex_escape }}'
+    line: "$INCLUDE {{ bind_ipa_zone_file }}"
+    state: present
+  become: true
+  notify: Reload bind9 for IPA zone
+
+- name: Valider la syntaxe de la zone complète {{ infra_domain }} (avec $INCLUDE)
+  ansible.builtin.command: "named-checkzone {{ infra_domain }} {{ bind_zone_file }}"
+  become: true
+  changed_when: false
+
+- name: Appliquer le rechargement BIND9 si la zone a été modifiée
+  ansible.builtin.meta: flush_handlers
+
+# --- Vérifications DNS (via le résolveur système par défaut, sans @127.0.0.1) ---
+- name: Vérifier l'enregistrement A de {{ ipa_fqdn }}
+  ansible.builtin.command: "dig +short A {{ ipa_fqdn }}"
+  register: dns_ipa_check_a
+  changed_when: false
+
+- name: Vérifier l'enregistrement SRV _ldap._tcp.{{ infra_domain }}
+  ansible.builtin.command: "dig +short SRV _ldap._tcp.{{ infra_domain }}"
+  register: dns_ipa_check_ldap_srv
+  changed_when: false
+
+- name: Vérifier l'enregistrement SRV _kerberos._udp.{{ infra_domain }}
+  ansible.builtin.command: "dig +short SRV _kerberos._udp.{{ infra_domain }}"
+  register: dns_ipa_check_krb_srv
+  changed_when: false
+
+- name: Vérifier l'enregistrement TXT _kerberos.{{ infra_domain }}
+  ansible.builtin.command: "dig +short TXT _kerberos.{{ infra_domain }}"
+  register: dns_ipa_check_krb_txt
+  changed_when: false
+
+- name: Afficher les résultats de découverte DNS FreeIPA
+  ansible.builtin.debug:
+    msg:
+      - "A   {{ ipa_fqdn }} -> {{ dns_ipa_check_a.stdout }}"
+      - "SRV _ldap._tcp.{{ infra_domain }} -> {{ dns_ipa_check_ldap_srv.stdout }}"
+      - "SRV _kerberos._udp.{{ infra_domain }} -> {{ dns_ipa_check_krb_srv.stdout }}"
+      - "TXT _kerberos.{{ infra_domain }} -> {{ dns_ipa_check_krb_txt.stdout }}"
+
+- name: Confirmer que tous les enregistrements DNS FreeIPA répondent correctement
+  ansible.builtin.assert:
+    that:
+      - vm_ip in dns_ipa_check_a.stdout_lines
+      - (ipa_fqdn ~ '.') in dns_ipa_check_ldap_srv.stdout
+      - (ipa_fqdn ~ '.') in dns_ipa_check_krb_srv.stdout
+      - ipa_realm in dns_ipa_check_krb_txt.stdout
+    fail_msg: >-
+      Un ou plusieurs enregistrements DNS FreeIPA ne répondent pas via le résolveur système.
+      Vérifiez `sudo named-checkzone {{ infra_domain }} {{ bind_zone_file }}` et `resolvectl status`.

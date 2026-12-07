@@ -1,0 +1,19 @@
+---
+# =============================================================================
+# TP3 — Étape 3 : Script de sauvegarde (.prom), règles d'alerte et tests promtool
+# =============================================================================
+# Exécution : ansible-playbook playbooks/tp3/30-alertes.yml --ask-vault-pass
+# (Ajoutez -K si sudo demande un mot de passe)
+
+- name: "TP3 / Étape 3 — Métrique de sauvegarde Restic, règles d'alerte et tests unitaires promtool"
+  hosts: cible
+  gather_facts: true
+  become: false
+  vars_files:
+    - ../../group_vars/all/vars.yml
+    - ../../group_vars/vault.yml
+  roles:
+    - role: backup_restic
+    - role: prometheus
+      vars:
+        prometheus_enable_rules: true
